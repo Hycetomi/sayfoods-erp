@@ -1,0 +1,537 @@
+"""Atomic service functions for Order confirmation, Returns, Voids, and Auto-FIFO Payment Verification."""
+
+from decimal import Decimal, ROUND_HALF_UP
+from typing import Any
+
+from django.db import transaction
+from django.db.models import Sum
+from django.utils import timezone
+from rest_framework.exceptions import PermissionDenied, ValidationError
+
+from core.models import Location, Notification, User
+from inventory.models import BranchSKUConfig, FinishedStock, ProductSKU
+from operations.services import _update_finished_stock_weighted_avg
+from sales.models import (
+    Customer,
+    CustomerPayment,
+    CustomerReturn,
+    Order,
+    OrderItem,
+    PaymentAllocation,
+)
+
+MONEY_QUANT = Decimal("0.01")
+UNIT_QUANT = Decimal("0.0001")
+
+
+def _q_money(val: Decimal) -> Decimal:
+    return val.quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
+
+
+def _q_unit(val: Decimal) -> Decimal:
+    return val.quantize(UNIT_QUANT, rounding=ROUND_HALF_UP)
+
+
+def _is_admin(user: User) -> bool:
+    return bool(user.is_superuser or user.role == User.Role.ADMIN)
+
+
+def get_customer_outstanding_balance(customer: Customer) -> Decimal:
+    """Compute customer's running ledger balance: Confirmed Orders - Confirmed Payments - Credit Notes/Refunds."""
+    orders_total = (
+        Order.objects.filter(customer=customer, status=Order.Status.CONFIRMED)
+        .aggregate(total=Sum("total_amount"))["total"]
+        or Decimal("0.00")
+    )
+    payments_total = (
+        CustomerPayment.objects.filter(
+            customer=customer, status=CustomerPayment.Status.CONFIRMED
+        )
+        .aggregate(total=Sum("amount"))["total"]
+        or Decimal("0.00")
+    )
+    credits_total = (
+        CustomerReturn.objects.filter(
+            order__customer=customer,
+            order__status=Order.Status.CONFIRMED,
+            resolution__in=[
+                CustomerReturn.Resolution.CREDIT_NOTE,
+                CustomerReturn.Resolution.REFUND,
+            ],
+        )
+        .aggregate(total=Sum("credit_amount"))["total"]
+        or Decimal("0.00")
+    )
+    return _q_money(orders_total - payments_total - credits_total)
+
+
+def _allocate_payment_fifo(payment: CustomerPayment) -> list[PaymentAllocation]:
+    """Allocate a confirmed payment's unallocated_credit to the customer's oldest unpaid/partial orders."""
+    remaining = _q_money(payment.unallocated_credit)
+    if remaining <= 0:
+        return []
+
+    unpaid_orders = list(
+        Order.objects.select_for_update()
+        .filter(
+            customer=payment.customer,
+            status=Order.Status.CONFIRMED,
+            payment_status__in=[Order.PaymentStatus.UNPAID, Order.PaymentStatus.PARTIAL],
+        )
+        .order_by("created_at", "id")
+    )
+
+    allocations: list[PaymentAllocation] = []
+    for order in unpaid_orders:
+        if remaining <= 0:
+            break
+        order_due = _q_money(order.total_amount - order.amount_allocated)
+        if order_due <= 0:
+            continue
+
+        alloc_amt = min(remaining, order_due)
+        alloc = PaymentAllocation.objects.create(
+            payment=payment,
+            order=order,
+            amount_allocated=alloc_amt,
+        )
+        allocations.append(alloc)
+
+        order.amount_allocated = _q_money(order.amount_allocated + alloc_amt)
+        if order.amount_allocated >= order.total_amount:
+            order.payment_status = Order.PaymentStatus.PAID
+        else:
+            order.payment_status = Order.PaymentStatus.PARTIAL
+        order.save(update_fields=["amount_allocated", "payment_status", "updated_at"])
+
+        remaining = _q_money(remaining - alloc_amt)
+
+    payment.unallocated_credit = remaining
+    payment.save(update_fields=["unallocated_credit", "updated_at"])
+    return allocations
+
+
+@transaction.atomic
+def create_and_confirm_order(
+    *,
+    order_number: str,
+    location: Location,
+    customer: Customer,
+    channel: str,
+    items: list[dict[str, Any]],
+    created_by: User,
+    override_credit_limit: bool = False,
+    credit_override_by: User | None = None,
+    notes: str = "",
+) -> Order:
+    """
+    Confirm a B2B/B2C order atomically:
+    - Enforces branch isolation for Branch Sales Reps
+    - Validates SKU channel flags (allow_b2b / allow_b2c) and BranchSKUConfig
+    - Locks FinishedStock at location and checks availability
+    - Snapshots unit_price and unit_cogs on OrderItem
+    - Enforces customer credit_limit (Admin override required if exceeded)
+    - Deducts stock and auto-applies any existing unallocated customer credit
+    """
+    if (
+        created_by.role == User.Role.BRANCH_SALES_REP
+        and not created_by.is_superuser
+        and (created_by.assigned_location is None or created_by.assigned_location.id != location.id)
+    ):
+        raise PermissionDenied("Branch Sales Reps can only create orders for their assigned branch.")
+
+    if not items:
+        raise ValidationError({"items": "An order must contain at least one line item."})
+
+    # Lock customer row to serialize credit-limit checks
+    locked_customer = Customer.objects.select_for_update().get(id=customer.id)
+
+    sku_ids = sorted({str(i["product_sku_id"]) for i in items})
+    skus_by_id = {str(s.id): s for s in ProductSKU.objects.filter(id__in=sku_ids, is_active=True)}
+    if len(skus_by_id) != len(sku_ids):
+        raise ValidationError({"items": "One or more SKUs were not found or are inactive."})
+
+    # Check BranchSKUConfig rules
+    branch_configs = {
+        str(cfg.product_sku.id): cfg
+        for cfg in BranchSKUConfig.objects.select_related("product_sku").filter(
+            location=location, product_sku_id__in=sku_ids
+        )
+    }
+
+    # Lock FinishedStock rows in deterministic order
+    locked_stocks = {
+        str(st.product_sku.id): st
+        for st in FinishedStock.objects.select_for_update()
+        .select_related("product_sku")
+        .filter(location=location, product_sku_id__in=sku_ids)
+        .order_by("product_sku_id")
+    }
+
+    line_plan = []
+    total_amount = Decimal("0.00")
+
+    for item in items:
+        sku = skus_by_id[str(item["product_sku_id"])]
+        qty = _q_unit(Decimal(str(item["quantity"])))
+        if qty <= 0:
+            raise ValidationError({"items": "Item quantity must be greater than zero."})
+
+        if channel == Order.Channel.B2B and not sku.allow_b2b:
+            raise ValidationError({"items": f"SKU {sku.sku_code} is not enabled for B2B sales."})
+        if channel == Order.Channel.B2C and not sku.allow_b2c:
+            raise ValidationError({"items": f"SKU {sku.sku_code} is not enabled for B2C sales."})
+
+        cfg = branch_configs.get(str(sku.id))
+        if cfg is not None and not cfg.is_enabled:
+            raise ValidationError({"items": f"SKU {sku.sku_code} is disabled at {location.name}."})
+        if not location.can_repackage and cfg is None:
+            raise ValidationError({"items": f"SKU {sku.sku_code} is not enabled in BranchSKUConfig for {location.name}."})
+
+        stock = locked_stocks.get(str(sku.id))
+        if stock is None or stock.quantity_on_hand < qty:
+            available = stock.quantity_on_hand if stock else Decimal("0.0000")
+            raise ValidationError(
+                {"items": f"Insufficient stock for {sku.sku_code} at {location.name} (available: {available})."}
+            )
+
+        default_price = sku.wholesale_price if channel == Order.Channel.B2B else sku.retail_price
+        unit_price = _q_money(Decimal(str(item.get("unit_price", default_price))))
+        line_total = _q_money(qty * unit_price)
+        total_amount = _q_money(total_amount + line_total)
+        line_plan.append((sku, stock, qty, unit_price, stock.weighted_avg_cogs, line_total))
+
+    # Credit limit check
+    credit_overridden = False
+    override_user = None
+    if locked_customer.credit_limit is not None:
+        current_balance = get_customer_outstanding_balance(locked_customer)
+        projected_balance = _q_money(current_balance + total_amount)
+        if projected_balance > locked_customer.credit_limit:
+            approver = credit_override_by or created_by
+            if not (override_credit_limit and _is_admin(approver)):
+                raise PermissionDenied(
+                    f"Order exceeds credit limit ({locked_customer.credit_limit}). "
+                    f"Projected balance: {projected_balance}. Admin override required."
+                )
+            credit_overridden = True
+            override_user = approver
+
+    # Deduct stock
+    for _, stock, qty, _, _, _ in line_plan:
+        stock.quantity_on_hand = _q_unit(stock.quantity_on_hand - qty)
+        stock.save(update_fields=["quantity_on_hand", "updated_at"])
+
+    # Create Order and OrderItems with immutable price/COGS snapshots
+    order = Order.objects.create(
+        order_number=order_number,
+        location=location,
+        customer=locked_customer,
+        channel=channel,
+        status=Order.Status.CONFIRMED,
+        payment_status=Order.PaymentStatus.UNPAID,
+        total_amount=total_amount,
+        amount_allocated=Decimal("0.00"),
+        credit_limit_overridden=credit_overridden,
+        credit_override_by=override_user,
+        created_by=created_by,
+        notes=notes,
+    )
+
+    for sku, _, qty, unit_price, unit_cogs, line_total in line_plan:
+        OrderItem.objects.create(
+            order=order,
+            product_sku=sku,
+            quantity=qty,
+            unit_price_snapshot=unit_price,
+            unit_cogs_snapshot=unit_cogs,
+            line_total=line_total,
+        )
+
+    # Auto-apply any existing unallocated credit from prior confirmed payments (FIFO)
+    payments_with_credit = list(
+        CustomerPayment.objects.select_for_update()
+        .filter(
+            customer=locked_customer,
+            status=CustomerPayment.Status.CONFIRMED,
+            unallocated_credit__gt=Decimal("0.00"),
+        )
+        .order_by("created_at", "id")
+    )
+    for payment in payments_with_credit:
+        _allocate_payment_fifo(payment)
+
+    order.refresh_from_db()
+    return order
+
+
+@transaction.atomic
+def void_order(*, order_id, voided_by: User, void_reason: str) -> Order:
+    """Admin-only order void: reverses stock deduction and frees any payment allocations back to customer credit."""
+    if not _is_admin(voided_by):
+        raise PermissionDenied("Only Admin users can void orders.")
+    if not void_reason or not void_reason.strip():
+        raise ValidationError({"void_reason": "A void reason is mandatory."})
+
+    order = Order.objects.select_for_update().select_related("location", "customer").get(id=order_id)
+    if order.status == Order.Status.VOIDED:
+        raise ValidationError("Order is already voided.")
+
+    # Restore FinishedStock for each item at its original snapshotted COGS
+    for item in order.items.select_related("product_sku").all():
+        _update_finished_stock_weighted_avg(
+            location=order.location,
+            product_sku=item.product_sku,
+            added_qty=item.quantity,
+            added_unit_cogs=item.unit_cogs_snapshot,
+        )
+
+    # Mark order VOIDED before reallocating freed payments so it is excluded from FIFO
+    order.status = Order.Status.VOIDED
+    order.amount_allocated = Decimal("0.00")
+    order.payment_status = Order.PaymentStatus.UNPAID
+    order.voided_by = voided_by
+    order.void_reason = void_reason.strip()
+    order.save(
+        update_fields=[
+            "status",
+            "amount_allocated",
+            "payment_status",
+            "voided_by",
+            "void_reason",
+            "updated_at",
+        ]
+    )
+
+    # Release payment allocations back to their source payments and re-run FIFO on remaining open orders
+    allocations = list(
+        PaymentAllocation.objects.select_for_update()
+        .select_related("payment")
+        .filter(order=order)
+    )
+    affected_payments = []
+    for alloc in allocations:
+        payment = CustomerPayment.objects.select_for_update().get(id=alloc.payment.id)
+        payment.unallocated_credit = _q_money(payment.unallocated_credit + alloc.amount_allocated)
+        payment.save(update_fields=["unallocated_credit", "updated_at"])
+        affected_payments.append(payment)
+        alloc.delete()
+
+    for payment in affected_payments:
+        _allocate_payment_fifo(payment)
+
+    return order
+
+
+@transaction.atomic
+def record_customer_return(
+    *,
+    order_id,
+    product_sku: ProductSKU,
+    quantity: Decimal,
+    reason: str,
+    created_by: User,
+    resolution: str = CustomerReturn.Resolution.REPLACEMENT,
+    stock_disposition: str = CustomerReturn.StockDisposition.SPOILAGE,
+    salvage_sku: ProductSKU | None = None,
+    credit_amount: Decimal | None = None,
+) -> CustomerReturn:
+    """
+    Record a customer return:
+    - Default resolution is REPLACEMENT: customer ledger unchanged, deducts replacement stock, logs replacement COGS.
+    - Optional CREDIT_NOTE / REFUND: reduces customer's running balance.
+    - Returned goods routed to RESTOCK, SALVAGE, or SPOILAGE.
+    """
+    qty = _q_unit(quantity)
+    if qty <= 0:
+        raise ValidationError({"quantity": "Return quantity must be greater than zero."})
+    if not reason or not reason.strip():
+        raise ValidationError({"reason": "Return reason is required."})
+
+    order = Order.objects.select_for_update().select_related("location").get(id=order_id)
+    if order.status != Order.Status.CONFIRMED:
+        raise ValidationError("Returns can only be logged against confirmed orders.")
+
+    order_item = order.items.filter(product_sku=product_sku).first()
+    if order_item is None:
+        raise ValidationError({"product_sku": "This SKU was not part of the specified order."})
+
+    # Route returned physical stock
+    if stock_disposition == CustomerReturn.StockDisposition.RESTOCK:
+        _update_finished_stock_weighted_avg(
+            location=order.location,
+            product_sku=product_sku,
+            added_qty=qty,
+            added_unit_cogs=order_item.unit_cogs_snapshot,
+        )
+    elif stock_disposition == CustomerReturn.StockDisposition.SALVAGE and salvage_sku is not None:
+        _update_finished_stock_weighted_avg(
+            location=order.location,
+            product_sku=salvage_sku,
+            added_qty=qty,
+            added_unit_cogs=order_item.unit_cogs_snapshot,
+        )
+
+    replacement_cogs = Decimal("0.00")
+    final_credit = Decimal("0.00")
+
+    if resolution == CustomerReturn.Resolution.REPLACEMENT:
+        try:
+            stock = FinishedStock.objects.select_for_update().get(
+                location=order.location,
+                product_sku=product_sku,
+            )
+        except FinishedStock.DoesNotExist:
+            raise ValidationError("No stock available at branch to fulfill replacement.")
+        if stock.quantity_on_hand < qty:
+            raise ValidationError(
+                f"Insufficient stock for replacement (available: {stock.quantity_on_hand}, needed: {qty})."
+            )
+        stock.quantity_on_hand = _q_unit(stock.quantity_on_hand - qty)
+        stock.save(update_fields=["quantity_on_hand", "updated_at"])
+        replacement_cogs = _q_money(qty * stock.weighted_avg_cogs)
+    else:
+        final_credit = (
+            _q_money(credit_amount)
+            if credit_amount is not None
+            else _q_money(qty * order_item.unit_price_snapshot)
+        )
+
+    return CustomerReturn.objects.create(
+        order=order,
+        product_sku=product_sku,
+        quantity=qty,
+        resolution=resolution,
+        stock_disposition=stock_disposition,
+        replacement_cogs=replacement_cogs,
+        credit_amount=final_credit,
+        reason=reason.strip(),
+        created_by=created_by,
+    )
+
+
+@transaction.atomic
+def log_customer_payment(
+    *,
+    customer: Customer,
+    location: Location,
+    amount: Decimal,
+    payment_method: str,
+    logged_by: User,
+    bank_reference: str = "",
+    sender_name: str = "",
+    receipt_url: str = "",
+) -> CustomerPayment:
+    """
+    Anti-theft payment logging:
+    - Cash is strictly restricted to Admin override.
+    - Bank Transfer / POS require bank_reference, sender_name, and receipt_url.
+    - Starts as PENDING and triggers Admin notifications.
+    """
+    amt = _q_money(amount)
+    if amt <= 0:
+        raise ValidationError({"amount": "Payment amount must be greater than zero."})
+
+    if (
+        logged_by.role == User.Role.BRANCH_SALES_REP
+        and not logged_by.is_superuser
+        and (logged_by.assigned_location is None or logged_by.assigned_location.id != location.id)
+    ):
+        raise PermissionDenied("Branch Sales Reps can only log payments for their assigned branch.")
+
+    if payment_method == CustomerPayment.PaymentMethod.CASH:
+        if not _is_admin(logged_by):
+            raise PermissionDenied("Cash payments are restricted to Admin override only.")
+    else:
+        missing = {}
+        if not bank_reference.strip():
+            missing["bank_reference"] = "Bank reference is required."
+        if not sender_name.strip():
+            missing["sender_name"] = "Sender name is required."
+        if not receipt_url.strip():
+            missing["receipt_url"] = "Receipt upload URL is required."
+        if missing:
+            raise ValidationError(missing)
+
+    payment = CustomerPayment.objects.create(
+        customer=customer,
+        location=location,
+        amount=amt,
+        unallocated_credit=amt,
+        payment_method=payment_method,
+        bank_reference=bank_reference.strip(),
+        sender_name=sender_name.strip(),
+        receipt_url=receipt_url.strip(),
+        status=CustomerPayment.Status.PENDING,
+        logged_by=logged_by,
+    )
+
+    admins = list(User.objects.filter(role=User.Role.ADMIN, is_active=True))
+    for admin_user in admins:
+        Notification.objects.create(
+            recipient=admin_user,
+            notification_type=Notification.NotificationType.PENDING_TRANSFER,
+            title="Pending Transfer Verification",
+            message=(
+                f"{logged_by.username} logged {payment.get_payment_method_display()} of "
+                f"{amt} for {customer.name} (Ref: {payment.bank_reference or 'N/A'})."
+            ),
+            reference_id=payment.id,
+        )
+
+    return payment
+
+
+@transaction.atomic
+def verify_customer_payment(
+    *,
+    payment_id,
+    action: str,
+    verified_by: User,
+    rejection_reason: str = "",
+) -> CustomerPayment:
+    """
+    Admin bank verification + Auto-FIFO allocation:
+    - CONFIRM: Marks payment CONFIRMED and settles customer's oldest unpaid/partial invoices first,
+      storing any overpayment in unallocated_credit.
+    - REJECT: Marks payment REJECTED with mandatory rejection_reason.
+    """
+    if not _is_admin(verified_by):
+        raise PermissionDenied("Only Admin users can verify or reject customer payments.")
+
+    payment = CustomerPayment.objects.select_for_update().select_related("customer").get(id=payment_id)
+    if payment.status != CustomerPayment.Status.PENDING:
+        raise ValidationError(f"Payment cannot be verified because its status is {payment.status}.")
+
+    action_upper = action.upper()
+    if action_upper == "REJECT":
+        if not rejection_reason or not rejection_reason.strip():
+            raise ValidationError({"rejection_reason": "Rejection reason is mandatory."})
+        payment.status = CustomerPayment.Status.REJECTED
+        payment.unallocated_credit = Decimal("0.00")
+        payment.verified_by = verified_by
+        payment.verified_at = timezone.now()
+        payment.rejection_reason = rejection_reason.strip()
+        payment.save(
+            update_fields=[
+                "status",
+                "unallocated_credit",
+                "verified_by",
+                "verified_at",
+                "rejection_reason",
+                "updated_at",
+            ]
+        )
+        return payment
+
+    if action_upper != "CONFIRM":
+        raise ValidationError({"action": "Action must be CONFIRM or REJECT."})
+
+    payment.status = CustomerPayment.Status.CONFIRMED
+    payment.verified_by = verified_by
+    payment.verified_at = timezone.now()
+    payment.save(update_fields=["status", "verified_by", "verified_at", "updated_at"])
+
+    _allocate_payment_fifo(payment)
+    payment.refresh_from_db()
+    return payment

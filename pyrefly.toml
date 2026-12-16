@@ -1,0 +1,8 @@
+project-includes = ["backend"]
+project-excludes = [".docker-site-packages", "**/__pycache__"]
+search-path = ["backend"]
+site-package-path = [".docker-site-packages"]
+python-version = "3.12"
+
+[errors]
+bad-override = false
