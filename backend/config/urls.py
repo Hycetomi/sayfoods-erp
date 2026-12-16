@@ -6,6 +6,8 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
+from core.serializers import SayfoodsTokenObtainPairSerializer
+
 
 @api_view(["GET"])
 @permission_classes([AllowAny])
@@ -28,7 +30,11 @@ def health_check(request):
 urlpatterns = [
     path("admin/", admin.site.urls),
     path("api/health/", health_check, name="health-check"),
-    path("api/auth/token/", TokenObtainPairView.as_view(), name="token-obtain-pair"),
+    path(
+        "api/auth/token/",
+        TokenObtainPairView.as_view(serializer_class=SayfoodsTokenObtainPairSerializer),
+        name="token-obtain-pair",
+    ),
     path("api/auth/token/refresh/", TokenRefreshView.as_view(), name="token-refresh"),
     path("api/core/", include("core.urls")),
     path("api/inventory/", include("inventory.urls")),
