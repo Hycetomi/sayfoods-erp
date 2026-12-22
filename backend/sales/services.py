@@ -65,6 +65,114 @@ def get_customer_outstanding_balance(customer: Customer) -> Decimal:
     return _q_money(orders_total - payments_total - credits_total)
 
 
+def get_customer_ledger(customer: Customer) -> dict[str, Any]:
+    """Build chronological running ledger (Orders = Debit, Confirmed Payments & Credit Notes = Credit)."""
+    entries: list[dict[str, Any]] = []
+
+    orders = Order.objects.filter(
+        customer=customer, status=Order.Status.CONFIRMED
+    ).select_related("location").order_by("created_at", "id")
+    for order in orders:
+        entries.append(
+            {
+                "id": str(order.id),
+                "date": order.created_at.isoformat(),
+                "entry_type": "ORDER",
+                "reference": order.order_number,
+                "description": f"{order.channel} Order ({order.location.name}) — {order.payment_status}",
+                "debit": order.total_amount,
+                "credit": Decimal("0.00"),
+                "status": order.payment_status,
+            }
+        )
+
+    payments = CustomerPayment.objects.filter(
+        customer=customer, status=CustomerPayment.Status.CONFIRMED
+    ).select_related("location").order_by("verified_at", "created_at", "id")
+    for pay in payments:
+        ts = pay.verified_at or pay.created_at
+        entries.append(
+            {
+                "id": str(pay.id),
+                "date": ts.isoformat(),
+                "entry_type": "PAYMENT",
+                "reference": pay.bank_reference or pay.payment_method,
+                "description": f"{pay.get_payment_method_display()} ({pay.location.name})",
+                "debit": Decimal("0.00"),
+                "credit": pay.amount,
+                "status": pay.status,
+            }
+        )
+
+    returns = CustomerReturn.objects.filter(
+        order__customer=customer,
+        order__status=Order.Status.CONFIRMED,
+        resolution__in=[
+            CustomerReturn.Resolution.CREDIT_NOTE,
+            CustomerReturn.Resolution.REFUND,
+        ],
+    ).select_related("order", "product_sku").order_by("created_at", "id")
+    for ret in returns:
+        entries.append(
+            {
+                "id": str(ret.id),
+                "date": ret.created_at.isoformat(),
+                "entry_type": ret.resolution,
+                "reference": ret.order.order_number,
+                "description": f"{ret.get_resolution_display()} — {ret.product_sku.name} ({ret.reason})",
+                "debit": Decimal("0.00"),
+                "credit": ret.credit_amount,
+                "status": ret.resolution,
+            }
+        )
+
+    entries.sort(key=lambda e: e["date"])
+
+    running = Decimal("0.00")
+    total_debits = Decimal("0.00")
+    total_credits = Decimal("0.00")
+    formatted_entries = []
+    for e in entries:
+        debit = _q_money(e["debit"])
+        credit = _q_money(e["credit"])
+        total_debits = _q_money(total_debits + debit)
+        total_credits = _q_money(total_credits + credit)
+        running = _q_money(running + debit - credit)
+        formatted_entries.append(
+            {
+                "id": e["id"],
+                "date": e["date"],
+                "entry_type": e["entry_type"],
+                "reference": e["reference"],
+                "description": e["description"],
+                "debit": str(debit),
+                "credit": str(credit),
+                "running_balance": str(running),
+                "status": e["status"],
+            }
+        )
+
+    unallocated_credit = (
+        CustomerPayment.objects.filter(
+            customer=customer,
+            status=CustomerPayment.Status.CONFIRMED,
+            unallocated_credit__gt=Decimal("0.00"),
+        ).aggregate(total=Sum("unallocated_credit"))["total"]
+        or Decimal("0.00")
+    )
+
+    return {
+        "customer_id": str(customer.id),
+        "customer_name": customer.name,
+        "credit_limit": str(customer.credit_limit) if customer.credit_limit is not None else None,
+        "total_invoiced": str(total_debits),
+        "total_credited": str(total_credits),
+        "outstanding_balance": str(running),
+        "unallocated_credit": str(_q_money(unallocated_credit)),
+        "entries": formatted_entries,
+    }
+
+
 def _allocate_payment_fifo(payment: CustomerPayment) -> list[PaymentAllocation]:
     """Allocate a confirmed payment's unallocated_credit to the customer's oldest unpaid/partial orders."""
     remaining = _q_money(payment.unallocated_credit)

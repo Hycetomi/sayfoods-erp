@@ -155,3 +155,11 @@ class APIRBACIntegrationTests(APITestCase):
         order_check = self.client.get(f"/api/sales/orders/{order_id}/")
         self.assertEqual(order_check.data["payment_status"], "PAID")
         self.assertIn("unit_cogs_snapshot", order_check.data["items"][0])
+
+        # Verify Customer Profile Running Ledger endpoint
+        ledger_res = self.client.get(f"/api/sales/customers/{self.customer.id}/ledger/")
+        self.assertEqual(ledger_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(ledger_res.data["total_invoiced"], "11000.00")
+        self.assertEqual(ledger_res.data["total_credited"], "11000.00")
+        self.assertEqual(ledger_res.data["outstanding_balance"], "0.00")
+        self.assertEqual(len(ledger_res.data["entries"]), 2)

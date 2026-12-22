@@ -21,6 +21,7 @@ from sales.serializers import (
 )
 from sales.services import (
     create_and_confirm_order,
+    get_customer_ledger,
     log_customer_payment,
     record_customer_return,
     verify_customer_payment,
@@ -44,6 +45,11 @@ class CustomerViewSet(viewsets.ModelViewSet):
         return qs.filter(
             Q(assigned_location=user.assigned_location) | Q(assigned_location__isnull=True)
         )
+
+    @action(detail=True, methods=["get"], url_path="ledger")
+    def ledger(self, request, pk=None):
+        customer = cast(Customer, self.get_object())
+        return Response(get_customer_ledger(customer))
 
 
 class OrderViewSet(
