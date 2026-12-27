@@ -5,8 +5,16 @@ from rest_framework.test import APITestCase
 from rest_framework_simplejwt.tokens import AccessToken
 
 from core.models import Location, User
-from inventory.models import BaseMaterial, BranchSKUConfig, FinishedStock, ProductSKU
-from sales.models import Customer
+from inventory.models import (
+    BaseMaterial,
+    BranchSKUConfig,
+    FinishedStock,
+    PackagingMaterial,
+    ProductSKU,
+)
+from operations.models import Supplier
+from operations.services import record_packaging_purchase
+from sales.models import Customer, CustomerPayment, PaymentAllocation
 
 
 class APIRBACIntegrationTests(APITestCase):
@@ -163,3 +171,132 @@ class APIRBACIntegrationTests(APITestCase):
         self.assertEqual(ledger_res.data["total_credited"], "11000.00")
         self.assertEqual(ledger_res.data["outstanding_balance"], "0.00")
         self.assertEqual(len(ledger_res.data["entries"]), 2)
+
+        # Admin reverses confirmed payment -> allocations soft-reversed, order returns to UNPAID
+        rev_res = self.client.post(
+            f"/api/sales/payments/{payment_id}/reverse/",
+            {"reversal_reason": "Bank transfer bounced"},
+            format="json",
+        )
+        self.assertEqual(rev_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(rev_res.data["status"], CustomerPayment.Status.REVERSED)
+        self.assertTrue(
+            PaymentAllocation.objects.filter(payment_id=payment_id, is_reversed=True).exists()
+        )
+        order_after_rev = self.client.get(f"/api/sales/orders/{order_id}/")
+        self.assertEqual(order_after_rev.data["payment_status"], "UNPAID")
+
+    def test_security_controls_and_accounting_hardening(self):
+        # 1. Rep cannot raise customer credit_limit or change payment_terms
+        self.client.force_authenticate(user=self.rep)
+        patch_res = self.client.patch(
+            f"/api/sales/customers/{self.customer.id}/",
+            {"credit_limit": "999999.00"},
+            format="json",
+        )
+        self.assertEqual(patch_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 2. Rep cannot override catalog unit_price on order
+        price_res = self.client.post(
+            "/api/sales/orders/",
+            {
+                "order_number": "ORD-TAMPER-1",
+                "location": str(self.br2.id),
+                "customer": str(self.customer.id),
+                "channel": "B2C",
+                "items": [
+                    {
+                        "product_sku_id": str(self.sku_enabled.id),
+                        "quantity": "1",
+                        "unit_price": "1.00",
+                    }
+                ],
+            },
+            format="json",
+        )
+        self.assertEqual(price_res.status_code, status.HTTP_403_FORBIDDEN)
+
+        # 3. Duplicate order_number returns 400 (not 500)
+        ok_order = self.client.post(
+            "/api/sales/orders/",
+            {
+                "order_number": "ORD-DUP-1",
+                "location": str(self.br2.id),
+                "customer": str(self.customer.id),
+                "channel": "B2C",
+                "items": [{"product_sku_id": str(self.sku_enabled.id), "quantity": "2"}],
+            },
+            format="json",
+        )
+        self.assertEqual(ok_order.status_code, status.HTTP_201_CREATED)
+        dup_order = self.client.post(
+            "/api/sales/orders/",
+            {
+                "order_number": "ORD-DUP-1",
+                "location": str(self.br2.id),
+                "customer": str(self.customer.id),
+                "channel": "B2C",
+                "items": [{"product_sku_id": str(self.sku_enabled.id), "quantity": "1"}],
+            },
+            format="json",
+        )
+        self.assertEqual(dup_order.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 4. Capped return & credit note synced to order status
+        order_id = ok_order.data["id"]
+        over_ret = self.client.post(
+            "/api/sales/returns/",
+            {
+                "order": order_id,
+                "product_sku": str(self.sku_enabled.id),
+                "quantity": "5",
+                "resolution": "CREDIT_NOTE",
+                "stock_disposition": "SPOILAGE",
+                "reason": "Too many returned",
+            },
+            format="json",
+        )
+        self.assertEqual(over_ret.status_code, status.HTTP_400_BAD_REQUEST)
+
+        valid_ret = self.client.post(
+            "/api/sales/returns/",
+            {
+                "order": order_id,
+                "product_sku": str(self.sku_enabled.id),
+                "quantity": "2",
+                "resolution": "CREDIT_NOTE",
+                "stock_disposition": "SPOILAGE",
+                "reason": "Damaged in transit",
+            },
+            format="json",
+        )
+        self.assertEqual(valid_ret.status_code, status.HTTP_201_CREATED)
+        order_check = self.client.get(f"/api/sales/orders/{order_id}/")
+        self.assertEqual(order_check.data["payment_status"], "PAID")
+
+        # 5. Packaging purchase updates weighted avg cost & Supplier AP
+        self.client.force_authenticate(user=self.admin)
+        supplier = Supplier.objects.create(
+            name="PackCo", supplier_type=Supplier.SupplierType.PACKAGING
+        )
+        pkg = PackagingMaterial.objects.create(
+            name="Box",
+            sku_code="PKG-TEST-BOX",
+            location=self.hq,
+            quantity_on_hand=Decimal("10.0000"),
+            weighted_avg_cost=Decimal("100.0000"),
+        )
+        record_packaging_purchase(
+            purchase_code="PKG-PO-1",
+            location=self.hq,
+            packaging_material=pkg,
+            supplier=supplier,
+            quantity=Decimal("10"),
+            total_cost=Decimal("2000.00"),
+            created_by=self.admin,
+        )
+        pkg.refresh_from_db()
+        self.assertEqual(pkg.quantity_on_hand, Decimal("20.0000"))
+        self.assertEqual(pkg.weighted_avg_cost, Decimal("150.0000"))
+        sup_res = self.client.get(f"/api/operations/suppliers/{supplier.id}/")
+        self.assertEqual(sup_res.data["payable_balance"], "2000.00")

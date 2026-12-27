@@ -10,7 +10,10 @@ from rest_framework.exceptions import PermissionDenied, ValidationError
 
 from core.models import Location, Notification, User
 from inventory.models import BranchSKUConfig, FinishedStock, ProductSKU
-from operations.services import _update_finished_stock_weighted_avg
+from operations.services import (
+    _update_finished_stock_weighted_avg,
+    convert_sku_to_salvage_units,
+)
 from sales.models import (
     Customer,
     CustomerPayment,
@@ -304,7 +307,13 @@ def create_and_confirm_order(
             )
 
         default_price = sku.wholesale_price if channel == Order.Channel.B2B else sku.retail_price
-        unit_price = _q_money(Decimal(str(item.get("unit_price", default_price))))
+        if "unit_price" in item and item["unit_price"] is not None:
+            requested_price = _q_money(Decimal(str(item["unit_price"])))
+            if requested_price != _q_money(default_price) and not _is_admin(created_by):
+                raise PermissionDenied("Only Admin users can override catalog unit prices.")
+            unit_price = requested_price
+        else:
+            unit_price = _q_money(default_price)
         line_total = _q_money(qty * unit_price)
         total_amount = _q_money(total_amount + line_total)
         line_plan.append((sku, stock, qty, unit_price, stock.weighted_avg_cogs, line_total))
@@ -411,11 +420,12 @@ def void_order(*, order_id, voided_by: User, void_reason: str) -> Order:
         ]
     )
 
-    # Release payment allocations back to their source payments and re-run FIFO on remaining open orders
+    # Soft-reverse payment allocations back to their source payments (never hard-delete) and re-run FIFO
+    now = timezone.now()
     allocations = list(
         PaymentAllocation.objects.select_for_update()
         .select_related("payment")
-        .filter(order=order)
+        .filter(order=order, is_reversed=False)
     )
     affected_payments = []
     for alloc in allocations:
@@ -423,7 +433,10 @@ def void_order(*, order_id, voided_by: User, void_reason: str) -> Order:
         payment.unallocated_credit = _q_money(payment.unallocated_credit + alloc.amount_allocated)
         payment.save(update_fields=["unallocated_credit", "updated_at"])
         affected_payments.append(payment)
-        alloc.delete()
+        alloc.is_reversed = True
+        alloc.reversed_at = now
+        alloc.reversed_by = voided_by
+        alloc.save(update_fields=["is_reversed", "reversed_at", "reversed_by", "updated_at"])
 
     for payment in affected_payments:
         _allocate_payment_fifo(payment)
@@ -460,9 +473,26 @@ def record_customer_return(
     if order.status != Order.Status.CONFIRMED:
         raise ValidationError("Returns can only be logged against confirmed orders.")
 
-    order_item = order.items.filter(product_sku=product_sku).first()
+    order_item = order.items.select_related("product_sku__base_material").filter(product_sku=product_sku).first()
     if order_item is None:
         raise ValidationError({"product_sku": "This SKU was not part of the specified order."})
+
+    # Cap cumulative returned quantity to ordered quantity
+    already_returned = (
+        CustomerReturn.objects.filter(order=order, product_sku=product_sku)
+        .aggregate(total=Sum("quantity"))["total"]
+        or Decimal("0.0000")
+    )
+    max_returnable = _q_unit(order_item.quantity - already_returned)
+    if qty > max_returnable:
+        raise ValidationError(
+            {
+                "quantity": (
+                    f"Return quantity ({qty}) exceeds remaining returnable quantity ({max_returnable}) "
+                    f"for {product_sku.sku_code} on {order.order_number}."
+                )
+            }
+        )
 
     # Route returned physical stock
     if stock_disposition == CustomerReturn.StockDisposition.RESTOCK:
@@ -472,12 +502,22 @@ def record_customer_return(
             added_qty=qty,
             added_unit_cogs=order_item.unit_cogs_snapshot,
         )
-    elif stock_disposition == CustomerReturn.StockDisposition.SALVAGE and salvage_sku is not None:
+    elif stock_disposition == CustomerReturn.StockDisposition.SALVAGE:
+        if salvage_sku is None:
+            raise ValidationError(
+                {"salvage_sku": "A salvage_sku is required when stock_disposition is SALVAGE."}
+            )
+        converted_qty, converted_cost = convert_sku_to_salvage_units(
+            source_sku=order_item.product_sku,
+            source_qty=qty,
+            source_unit_cost=order_item.unit_cogs_snapshot,
+            salvage_sku=salvage_sku,
+        )
         _update_finished_stock_weighted_avg(
             location=order.location,
             product_sku=salvage_sku,
-            added_qty=qty,
-            added_unit_cogs=order_item.unit_cogs_snapshot,
+            added_qty=converted_qty,
+            added_unit_cogs=converted_cost,
         )
 
     replacement_cogs = Decimal("0.00")
@@ -499,11 +539,23 @@ def record_customer_return(
         stock.save(update_fields=["quantity_on_hand", "updated_at"])
         replacement_cogs = _q_money(qty * stock.weighted_avg_cogs)
     else:
-        final_credit = (
-            _q_money(credit_amount)
-            if credit_amount is not None
-            else _q_money(qty * order_item.unit_price_snapshot)
-        )
+        max_credit = _q_money(qty * order_item.unit_price_snapshot)
+        final_credit = _q_money(credit_amount) if credit_amount is not None else max_credit
+        if final_credit > max_credit:
+            raise ValidationError(
+                {"credit_amount": f"Credit amount ({final_credit}) cannot exceed returned value ({max_credit})."}
+            )
+        # Apply credit directly against the order's allocated amount so Order status & Running Ledger stay in sync
+        order_due = _q_money(order.total_amount - order.amount_allocated)
+        applied_to_order = min(final_credit, max(Decimal("0.00"), order_due))
+        if applied_to_order > 0:
+            order.amount_allocated = _q_money(order.amount_allocated + applied_to_order)
+            order.payment_status = (
+                Order.PaymentStatus.PAID
+                if order.amount_allocated >= order.total_amount
+                else Order.PaymentStatus.PARTIAL
+            )
+            order.save(update_fields=["amount_allocated", "payment_status", "updated_at"])
 
     return CustomerReturn.objects.create(
         order=order,
@@ -642,4 +694,64 @@ def verify_customer_payment(
 
     _allocate_payment_fifo(payment)
     payment.refresh_from_db()
+    return payment
+
+
+@transaction.atomic
+def reverse_customer_payment(
+    *,
+    payment_id,
+    reversed_by: User,
+    reversal_reason: str,
+) -> CustomerPayment:
+    """Admin-only reversal of a CONFIRMED payment (e.g., bounced transfer or mis-confirmation)."""
+    if not _is_admin(reversed_by):
+        raise PermissionDenied("Only Admin users can reverse confirmed payments.")
+    if not reversal_reason or not reversal_reason.strip():
+        raise ValidationError({"reversal_reason": "A reversal reason is mandatory."})
+
+    payment = CustomerPayment.objects.select_for_update().select_related("customer").get(id=payment_id)
+    if payment.status != CustomerPayment.Status.CONFIRMED:
+        raise ValidationError(f"Only CONFIRMED payments can be reversed (status={payment.status}).")
+
+    now = timezone.now()
+    allocations = list(
+        PaymentAllocation.objects.select_for_update()
+        .select_related("order")
+        .filter(payment=payment, is_reversed=False)
+    )
+    for alloc in allocations:
+        order = Order.objects.select_for_update().get(id=alloc.order.id)
+        order.amount_allocated = max(
+            Decimal("0.00"), _q_money(order.amount_allocated - alloc.amount_allocated)
+        )
+        if order.status == Order.Status.CONFIRMED:
+            if order.amount_allocated <= 0:
+                order.payment_status = Order.PaymentStatus.UNPAID
+            elif order.amount_allocated < order.total_amount:
+                order.payment_status = Order.PaymentStatus.PARTIAL
+            else:
+                order.payment_status = Order.PaymentStatus.PAID
+        order.save(update_fields=["amount_allocated", "payment_status", "updated_at"])
+
+        alloc.is_reversed = True
+        alloc.reversed_at = now
+        alloc.reversed_by = reversed_by
+        alloc.save(update_fields=["is_reversed", "reversed_at", "reversed_by", "updated_at"])
+
+    payment.status = CustomerPayment.Status.REVERSED
+    payment.unallocated_credit = Decimal("0.00")
+    payment.reversed_by = reversed_by
+    payment.reversed_at = now
+    payment.reversal_reason = reversal_reason.strip()
+    payment.save(
+        update_fields=[
+            "status",
+            "unallocated_credit",
+            "reversed_by",
+            "reversed_at",
+            "reversal_reason",
+            "updated_at",
+        ]
+    )
     return payment

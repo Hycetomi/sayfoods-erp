@@ -17,6 +17,7 @@ from inventory.models import (
 )
 from operations.models import (
     BulkBatch,
+    PackagingPurchase,
     ProcessingRun,
     ProcessingRunInput,
     ProcessingRunOutput,
@@ -35,6 +36,30 @@ def _q_money(val: Decimal) -> Decimal:
 
 def _q_unit(val: Decimal) -> Decimal:
     return val.quantize(UNIT_QUANT, rounding=ROUND_HALF_UP)
+
+
+def convert_sku_to_salvage_units(
+    *,
+    source_sku: ProductSKU,
+    source_qty: Decimal,
+    source_unit_cost: Decimal,
+    salvage_sku: ProductSKU,
+) -> tuple[Decimal, Decimal]:
+    """Convert broken/salvage source SKU units into salvage SKU units and cost via base_units_per_sku."""
+    if salvage_sku.base_material.id != source_sku.base_material.id:
+        raise ValidationError(
+            {
+                "salvage_sku": (
+                    f"Salvage SKU {salvage_sku.sku_code} does not match base material "
+                    f"of {source_sku.sku_code}."
+                )
+            }
+        )
+    total_base_units = source_qty * source_sku.base_units_per_sku
+    salvage_qty = _q_unit(total_base_units / salvage_sku.base_units_per_sku)
+    base_unit_cost = source_unit_cost / source_sku.base_units_per_sku
+    salvage_unit_cost = _q_unit(base_unit_cost * salvage_sku.base_units_per_sku)
+    return salvage_qty, salvage_unit_cost
 
 
 def _update_finished_stock_weighted_avg(
@@ -104,6 +129,58 @@ def record_bulk_batch(
         unit_cost=unit_cost,
         labor_cost=_q_money(labor_cost),
         energy_cost=_q_money(energy_cost),
+        received_at=received_at or timezone.now(),
+        notes=notes,
+        created_by=created_by,
+    )
+
+
+@transaction.atomic
+def record_packaging_purchase(
+    *,
+    purchase_code: str,
+    location: Location,
+    packaging_material: PackagingMaterial,
+    supplier: Supplier,
+    quantity: Decimal,
+    total_cost: Decimal,
+    created_by: User,
+    received_at=None,
+    notes: str = "",
+) -> PackagingPurchase:
+    """Record a packaging restock purchase, updating weighted_avg_cost & quantity_on_hand atomically."""
+    qty = _q_unit(quantity)
+    if qty <= 0:
+        raise ValidationError({"quantity": "Quantity must be greater than zero."})
+    cost = _q_money(total_cost)
+    if cost < 0:
+        raise ValidationError({"total_cost": "Total cost cannot be negative."})
+
+    pkg = PackagingMaterial.objects.select_for_update().select_related("location").get(
+        id=packaging_material.id
+    )
+    if pkg.location.id != location.id:
+        raise ValidationError(
+            {"packaging_material": f"{pkg.name} is stocked at {pkg.location.name}, not {location.name}."}
+        )
+
+    unit_cost = _q_unit(cost / qty)
+    old_qty = pkg.quantity_on_hand
+    old_cost = pkg.weighted_avg_cost
+    new_qty = _q_unit(old_qty + qty)
+    if new_qty > 0:
+        pkg.weighted_avg_cost = _q_unit(((old_qty * old_cost) + (qty * unit_cost)) / new_qty)
+    pkg.quantity_on_hand = new_qty
+    pkg.save(update_fields=["quantity_on_hand", "weighted_avg_cost", "updated_at"])
+
+    return PackagingPurchase.objects.create(
+        purchase_code=purchase_code,
+        location=location,
+        packaging_material=pkg,
+        supplier=supplier,
+        quantity=qty,
+        total_cost=cost,
+        unit_cost=unit_cost,
         received_at=received_at or timezone.now(),
         notes=notes,
         created_by=created_by,
@@ -414,12 +491,22 @@ def receive_stock_transfer(
             added_unit_cogs=transfer.unit_cost_snapshot,
         )
 
-    if salvage_q > 0 and salvage_sku is not None:
+    if salvage_q > 0:
+        if salvage_sku is None:
+            raise ValidationError(
+                {"salvage_sku": "A salvage_sku is required whenever quantity_salvage is greater than zero."}
+            )
+        converted_qty, converted_cost = convert_sku_to_salvage_units(
+            source_sku=transfer.product_sku,
+            source_qty=salvage_q,
+            source_unit_cost=transfer.unit_cost_snapshot,
+            salvage_sku=salvage_sku,
+        )
         _update_finished_stock_weighted_avg(
             location=transfer.to_location,
             product_sku=salvage_sku,
-            added_qty=salvage_q,
-            added_unit_cogs=transfer.unit_cost_snapshot,
+            added_qty=converted_qty,
+            added_unit_cogs=converted_cost,
         )
 
     transfer.quantity_received_good = good_q

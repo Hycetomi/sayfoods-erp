@@ -2,7 +2,7 @@
 
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useForm } from "react-hook-form";
 import { z } from "zod";
 
@@ -62,6 +62,12 @@ export default function PaymentsPage() {
       receipt_url: "",
     },
   });
+
+  useEffect(() => {
+    if (user?.assigned_location && !form.getValues("location")) {
+      form.setValue("location", user.assigned_location);
+    }
+  }, [user?.assigned_location, form]);
 
   const logMutation = useMutation({
     mutationFn: (payload: PaymentFormValues) =>
@@ -273,13 +279,17 @@ export default function PaymentsPage() {
                               <Button
                                 size="sm"
                                 variant="danger"
-                                onClick={() =>
+                                onClick={() => {
+                                  const reason = window.prompt(
+                                    "Enter reason for rejecting this payment:"
+                                  );
+                                  if (!reason || !reason.trim()) return;
                                   verifyMutation.mutate({
                                     id: pay.id,
                                     action: "REJECT",
-                                    rejection_reason: "Alert not found in bank statement",
-                                  })
-                                }
+                                    rejection_reason: reason.trim(),
+                                  });
+                                }}
                                 disabled={verifyMutation.isPending}
                               >
                                 Reject

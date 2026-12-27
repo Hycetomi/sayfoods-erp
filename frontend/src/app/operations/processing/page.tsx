@@ -88,7 +88,7 @@ export default function ProcessingRunsPage() {
   const form = useForm<ProcessingFormValues>({
     resolver: zodResolver(processingRunSchema),
     defaultValues: {
-      run_code: `RUN-${new Date().toISOString().slice(0, 10)}`,
+      run_code: `RUN-${Date.now().toString().slice(-6)}`,
       location: "",
       base_material: "",
       spoilage_quantity: 0,
@@ -127,7 +127,15 @@ export default function ProcessingRunsPage() {
       void queryClient.invalidateQueries({ queryKey: ["processing-runs"] });
       void queryClient.invalidateQueries({ queryKey: ["bulk-batches"] });
       void queryClient.invalidateQueries({ queryKey: ["finished-stock"] });
-      form.reset();
+      form.reset({
+        run_code: `RUN-${Date.now().toString().slice(-6)}`,
+        location: "",
+        base_material: "",
+        spoilage_quantity: 0,
+        notes: "",
+        inputs: [{ bulk_batch_id: "", quantity_used: 0 }],
+        outputs: [{ product_sku_id: "", quantity_produced: 0, is_salvage: false }],
+      });
     },
     onError: (err) => {
       setFormError(err instanceof Error ? err.message : "Failed to execute processing run");

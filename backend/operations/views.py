@@ -1,6 +1,8 @@
+from decimal import Decimal
 from typing import cast
 
-from django.db.models import Q
+from django.db.models import DecimalField, OuterRef, Q, Subquery, Sum, Value
+from django.db.models.functions import Coalesce
 from rest_framework import mixins, permissions, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied
@@ -8,8 +10,10 @@ from rest_framework.response import Response
 
 from core.models import User
 from core.permissions import IsAdminRole, IsHQManagerOrAdmin, get_authenticated_user
+from finance.models import SupplierPayment
 from operations.models import (
     BulkBatch,
+    PackagingPurchase,
     ProcessingRun,
     StockAdjustment,
     StockTransfer,
@@ -18,6 +22,8 @@ from operations.models import (
 from operations.serializers import (
     BulkBatchCreateSerializer,
     BulkBatchSerializer,
+    PackagingPurchaseCreateSerializer,
+    PackagingPurchaseSerializer,
     ProcessingRunExecuteSerializer,
     ProcessingRunSerializer,
     StockAdjustmentCreateSerializer,
@@ -33,15 +39,45 @@ from operations.services import (
     execute_processing_run,
     receive_stock_transfer,
     record_bulk_batch,
+    record_packaging_purchase,
 )
 
 
 class SupplierViewSet(viewsets.ModelViewSet):
-    queryset = Supplier.objects.all()
     serializer_class = SupplierSerializer
     permission_classes = [IsHQManagerOrAdmin]
     filterset_fields = ["supplier_type", "is_active"]
     search_fields = ["name", "contact_person", "phone"]
+
+    def get_queryset(self):
+        zero = Value(Decimal("0.00"), output_field=DecimalField(max_digits=14, decimal_places=2))
+        bulk_sub = (
+            BulkBatch.objects.filter(
+                supplier=OuterRef("pk"), source_type=BulkBatch.SourceType.EXTERNAL_PURCHASE
+            )
+            .values("supplier")
+            .annotate(total=Sum("total_cost"))
+            .values("total")[:1]
+        )
+        pkg_sub = (
+            PackagingPurchase.objects.filter(supplier=OuterRef("pk"))
+            .values("supplier")
+            .annotate(total=Sum("total_cost"))
+            .values("total")[:1]
+        )
+        paid_sub = (
+            SupplierPayment.objects.filter(
+                supplier=OuterRef("pk"), status=SupplierPayment.Status.PAID
+            )
+            .values("supplier")
+            .annotate(total=Sum("amount"))
+            .values("total")[:1]
+        )
+        return Supplier.objects.annotate(
+            _bulk_billed=Coalesce(Subquery(bulk_sub), zero),
+            _pkg_billed=Coalesce(Subquery(pkg_sub), zero),
+            _total_paid=Coalesce(Subquery(paid_sub), zero),
+        ).all()
 
 
 class BulkBatchViewSet(
@@ -198,3 +234,31 @@ class StockAdjustmentViewSet(
             approved_by=user,
         )
         return Response(StockAdjustmentSerializer(adj).data, status=status.HTTP_201_CREATED)
+
+
+class PackagingPurchaseViewSet(
+    mixins.ListModelMixin,
+    mixins.RetrieveModelMixin,
+    mixins.CreateModelMixin,
+    viewsets.GenericViewSet,
+):
+    queryset = PackagingPurchase.objects.select_related(
+        "location", "packaging_material", "supplier", "created_by"
+    ).all()
+    permission_classes = [IsHQManagerOrAdmin]
+    filterset_fields = ["location", "packaging_material", "supplier"]
+    search_fields = ["purchase_code", "notes"]
+
+    def get_serializer_class(self):
+        if self.action == "create":
+            return PackagingPurchaseCreateSerializer
+        return PackagingPurchaseSerializer
+
+    def create(self, request, *args, **kwargs):
+        serializer = PackagingPurchaseCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        purchase = record_packaging_purchase(
+            **serializer.validated_data,
+            created_by=get_authenticated_user(request),
+        )
+        return Response(PackagingPurchaseSerializer(purchase).data, status=status.HTTP_201_CREATED)

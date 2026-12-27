@@ -77,6 +77,8 @@ export default function CustomersDirectoryPage() {
     },
   });
 
+  const isAdmin = user?.role === "ADMIN";
+
   const createMutation = useMutation({
     mutationFn: (values: CustomerFormValues) =>
       apiFetch<Customer>("/sales/customers/", {
@@ -87,8 +89,12 @@ export default function CustomersDirectoryPage() {
           phone: values.phone || "",
           email: values.email || "",
           address: values.address || "",
-          payment_terms: values.payment_terms,
-          credit_limit: values.credit_limit ? values.credit_limit : null,
+          ...(isAdmin
+            ? {
+                payment_terms: values.payment_terms,
+                credit_limit: values.credit_limit ? values.credit_limit : null,
+              }
+            : {}),
           assigned_location: values.assigned_location || null,
         }),
       }),
@@ -170,20 +176,22 @@ export default function CustomersDirectoryPage() {
                       <option value="B2C">B2C (Retail)</option>
                     </select>
                   </div>
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-stone-700">
-                      Payment Terms
-                    </label>
-                    <select
-                      className="w-full rounded-md border border-stone-300 bg-white px-3 py-1.5 text-sm"
-                      {...form.register("payment_terms")}
-                    >
-                      <option value="POD">Pay on Delivery</option>
-                      <option value="BI_WEEKLY">Bi-Weekly</option>
-                      <option value="MONTHLY">Monthly</option>
-                      <option value="PAY_AS_YOU_SELL">Pay-As-You-Sell</option>
-                    </select>
-                  </div>
+                  {isAdmin && (
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-stone-700">
+                        Payment Terms
+                      </label>
+                      <select
+                        className="w-full rounded-md border border-stone-300 bg-white px-3 py-1.5 text-sm"
+                        {...form.register("payment_terms")}
+                      >
+                        <option value="POD">Pay on Delivery</option>
+                        <option value="BI_WEEKLY">Bi-Weekly</option>
+                        <option value="MONTHLY">Monthly</option>
+                        <option value="PAY_AS_YOU_SELL">Pay-As-You-Sell</option>
+                      </select>
+                    </div>
+                  )}
                 </div>
 
                 <div className="grid gap-4 sm:grid-cols-4">
@@ -202,17 +210,19 @@ export default function CustomersDirectoryPage() {
                       {...form.register("email")}
                     />
                   </div>
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-stone-700">
-                      Credit Limit (₦, optional)
-                    </label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      className="w-full rounded-md border border-stone-300 px-3 py-1.5 text-sm tabular-nums"
-                      {...form.register("credit_limit")}
-                    />
-                  </div>
+                  {isAdmin && (
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-stone-700">
+                        Credit Limit (₦, optional)
+                      </label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        className="w-full rounded-md border border-stone-300 px-3 py-1.5 text-sm tabular-nums"
+                        {...form.register("credit_limit")}
+                      />
+                    </div>
+                  )}
                   <div>
                     <label className="mb-1 block text-xs font-medium text-stone-700">Branch</label>
                     <select

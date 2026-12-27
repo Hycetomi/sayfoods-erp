@@ -1,6 +1,8 @@
+from decimal import Decimal
 from typing import cast
 
-from django.db.models import Q
+from django.db.models import DecimalField, OuterRef, Q, Subquery, Sum, Value
+from django.db.models.functions import Coalesce
 from rest_framework import mixins, permissions, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
@@ -10,6 +12,7 @@ from core.permissions import IsAdminRole, get_authenticated_user, scope_queryset
 from sales.models import Customer, CustomerPayment, CustomerReturn, Order
 from sales.serializers import (
     CustomerPaymentLogSerializer,
+    CustomerPaymentReverseSerializer,
     CustomerPaymentSerializer,
     CustomerPaymentVerifySerializer,
     CustomerReturnCreateSerializer,
@@ -24,19 +27,62 @@ from sales.services import (
     get_customer_ledger,
     log_customer_payment,
     record_customer_return,
+    reverse_customer_payment,
     verify_customer_payment,
     void_order,
 )
 
 
-class CustomerViewSet(viewsets.ModelViewSet):
+class CustomerViewSet(
+    mixins.ListModelMixin,
+    mixins.RetrieveModelMixin,
+    mixins.CreateModelMixin,
+    mixins.UpdateModelMixin,
+    viewsets.GenericViewSet,
+):
     serializer_class = CustomerSerializer
     permission_classes = [permissions.IsAuthenticated]
     filterset_fields = ["customer_type", "payment_terms", "assigned_location", "is_active"]
     search_fields = ["name", "phone", "email"]
 
     def get_queryset(self):
-        qs = Customer.objects.select_related("assigned_location").all()
+        zero = Value(Decimal("0.00"), output_field=DecimalField(max_digits=14, decimal_places=2))
+        orders_sub = (
+            Order.objects.filter(customer=OuterRef("pk"), status=Order.Status.CONFIRMED)
+            .values("customer")
+            .annotate(total=Sum("total_amount"))
+            .values("total")[:1]
+        )
+        payments_sub = (
+            CustomerPayment.objects.filter(
+                customer=OuterRef("pk"), status=CustomerPayment.Status.CONFIRMED
+            )
+            .values("customer")
+            .annotate(total=Sum("amount"))
+            .values("total")[:1]
+        )
+        credits_sub = (
+            CustomerReturn.objects.filter(
+                order__customer=OuterRef("pk"),
+                order__status=Order.Status.CONFIRMED,
+                resolution__in=[
+                    CustomerReturn.Resolution.CREDIT_NOTE,
+                    CustomerReturn.Resolution.REFUND,
+                ],
+            )
+            .values("order__customer")
+            .annotate(total=Sum("credit_amount"))
+            .values("total")[:1]
+        )
+        qs = (
+            Customer.objects.select_related("assigned_location")
+            .annotate(
+                _orders_total=Coalesce(Subquery(orders_sub), zero),
+                _payments_total=Coalesce(Subquery(payments_sub), zero),
+                _credits_total=Coalesce(Subquery(credits_sub), zero),
+            )
+            .all()
+        )
         user = get_authenticated_user(self.request)
         if user.is_superuser or user.role in (User.Role.ADMIN, User.Role.HQ_MANAGER):
             return qs
@@ -169,6 +215,8 @@ class CustomerPaymentViewSet(
             return CustomerPaymentLogSerializer
         if self.action == "verify":
             return CustomerPaymentVerifySerializer
+        if self.action == "reverse":
+            return CustomerPaymentReverseSerializer
         return CustomerPaymentSerializer
 
     def create(self, request, *args, **kwargs):
@@ -192,3 +240,15 @@ class CustomerPaymentViewSet(
             verified_by=get_authenticated_user(request),
         )
         return Response(CustomerPaymentSerializer(verified).data, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=["post"], permission_classes=[IsAdminRole], url_path="reverse")
+    def reverse(self, request, pk=None):
+        payment = cast(CustomerPayment, self.get_object())
+        serializer = CustomerPaymentReverseSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        reversed_payment = reverse_customer_payment(
+            payment_id=payment.id,
+            reversed_by=get_authenticated_user(request),
+            reversal_reason=serializer.validated_data["reversal_reason"],
+        )
+        return Response(CustomerPaymentSerializer(reversed_payment).data, status=status.HTTP_200_OK)

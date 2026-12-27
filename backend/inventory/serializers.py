@@ -51,7 +51,13 @@ class PackagingMaterialSerializer(serializers.ModelSerializer):
             "created_at",
             "updated_at",
         ]
-        read_only_fields = ["id", "created_at", "updated_at"]
+        read_only_fields = [
+            "id",
+            "quantity_on_hand",
+            "weighted_avg_cost",
+            "created_at",
+            "updated_at",
+        ]
 
     def get_is_low_stock(self, obj: PackagingMaterial) -> bool:
         return obj.quantity_on_hand <= obj.reorder_threshold

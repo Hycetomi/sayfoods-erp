@@ -12,17 +12,23 @@ import { apiFetch } from "@/lib/api";
 import { formatCurrency, formatQty } from "@/lib/utils";
 import type {
   CustomerPayment,
-  FinishedStock,
   Order,
   PaginatedResponse,
 } from "@/types/erp";
 
+interface DashboardSummary {
+  total_units_on_hand: string;
+  active_stock_lines: number;
+  total_orders_count: number;
+  pending_payments_count: number;
+}
+
 export default function DashboardPage() {
   const { user } = useAuth();
 
-  const { data: stockData } = useQuery({
-    queryKey: ["finished-stock"],
-    queryFn: () => apiFetch<PaginatedResponse<FinishedStock>>("/inventory/finished-stock/"),
+  const { data: summary } = useQuery({
+    queryKey: ["dashboard-summary"],
+    queryFn: () => apiFetch<DashboardSummary>("/core/dashboard-summary/"),
     enabled: !!user,
   });
 
@@ -39,10 +45,10 @@ export default function DashboardPage() {
     enabled: !!user,
   });
 
-  const totalUnitsOnHand =
-    stockData?.results.reduce((acc, row) => acc + Number(row.quantity_on_hand), 0) ?? 0;
-  const pendingCount = pendingPayments?.count ?? 0;
-  const totalOrdersCount = ordersData?.count ?? 0;
+  const totalUnitsOnHand = summary?.total_units_on_hand ?? "0";
+  const activeStockLines = summary?.active_stock_lines ?? 0;
+  const pendingCount = summary?.pending_payments_count ?? pendingPayments?.count ?? 0;
+  const totalOrdersCount = summary?.total_orders_count ?? ordersData?.count ?? 0;
 
   return (
     <AppShell title="Operations Overview">
@@ -56,7 +62,7 @@ export default function DashboardPage() {
               {formatQty(totalUnitsOnHand)}
             </div>
             <p className="mt-1 text-xs text-stone-500">
-              Across {stockData?.count ?? 0} active SKU stock lines
+              Across {activeStockLines} active SKU stock lines
             </p>
           </CardContent>
         </Card>

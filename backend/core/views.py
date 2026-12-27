@@ -1,11 +1,18 @@
+from decimal import Decimal
 from typing import cast
 
+from django.db.models import Sum
 from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action, api_view, permission_classes
 from rest_framework.response import Response
 
 from core.models import Location, Notification, StaffProfile, User
-from core.permissions import IsAdminRole, IsHQManagerOrAdmin, get_authenticated_user
+from core.permissions import (
+    IsAdminRole,
+    IsHQManagerOrAdmin,
+    get_authenticated_user,
+    scope_queryset_by_location,
+)
 from core.serializers import (
     LocationSerializer,
     NotificationSerializer,
@@ -13,12 +20,39 @@ from core.serializers import (
     UserCreateSerializer,
     UserSerializer,
 )
+from inventory.models import FinishedStock
+from sales.models import CustomerPayment, Order
 
 
 @api_view(["GET"])
 @permission_classes([permissions.IsAuthenticated])
 def current_user_view(request):
     return Response(UserSerializer(request.user).data)
+
+
+@api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated])
+def dashboard_summary_view(request):
+    """SQL-aggregated branch-scoped KPIs so the dashboard never sums only page 1."""
+    user = get_authenticated_user(request)
+    stock_qs = scope_queryset_by_location(FinishedStock.objects.all(), user, location_field="location")
+    orders_qs = scope_queryset_by_location(
+        Order.objects.filter(status=Order.Status.CONFIRMED), user, location_field="location"
+    )
+    pending_payments_qs = scope_queryset_by_location(
+        CustomerPayment.objects.filter(status=CustomerPayment.Status.PENDING),
+        user,
+        location_field="location",
+    )
+    total_units = stock_qs.aggregate(total=Sum("quantity_on_hand"))["total"] or Decimal("0.0000")
+    return Response(
+        {
+            "total_units_on_hand": str(total_units),
+            "active_stock_lines": stock_qs.count(),
+            "total_orders_count": orders_qs.count(),
+            "pending_payments_count": pending_payments_qs.count(),
+        }
+    )
 
 
 class LocationViewSet(viewsets.ModelViewSet):

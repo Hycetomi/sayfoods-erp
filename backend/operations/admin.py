@@ -2,6 +2,7 @@ from django.contrib import admin
 
 from .models import (
     BulkBatch,
+    PackagingPurchase,
     ProcessingRun,
     ProcessingRunInput,
     ProcessingRunOutput,
@@ -67,3 +68,10 @@ class StockTransferAdmin(admin.ModelAdmin):
 class StockAdjustmentAdmin(admin.ModelAdmin):
     list_display = ("location", "product_sku", "quantity_delta", "reason_code", "approved_by", "created_at")
     list_filter = ("location", "reason_code")
+
+
+@admin.register(PackagingPurchase)
+class PackagingPurchaseAdmin(admin.ModelAdmin):
+    list_display = ("purchase_code", "location", "packaging_material", "supplier", "quantity", "total_cost", "unit_cost")
+    list_filter = ("location", "supplier")
+    search_fields = ("purchase_code",)
