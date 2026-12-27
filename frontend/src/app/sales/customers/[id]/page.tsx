@@ -85,6 +85,8 @@ export default function CustomerProfilePage() {
     setEditing(true);
   };
 
+  const isAdmin = user?.role === "ADMIN";
+
   const updateMutation = useMutation({
     mutationFn: () =>
       apiFetch<Customer>(`/sales/customers/${customerId}/`, {
@@ -94,8 +96,12 @@ export default function CustomerProfilePage() {
           phone: editForm.phone,
           email: editForm.email,
           address: editForm.address,
-          payment_terms: editForm.payment_terms,
-          credit_limit: editForm.credit_limit ? editForm.credit_limit : null,
+          ...(isAdmin
+            ? {
+                payment_terms: editForm.payment_terms,
+                credit_limit: editForm.credit_limit ? editForm.credit_limit : null,
+              }
+            : {}),
         }),
       }),
     onSuccess: () => {
@@ -212,38 +218,42 @@ export default function CustomerProfilePage() {
                   </div>
                 </div>
                 <div className="grid gap-4 sm:grid-cols-3">
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-stone-700">
-                      Payment Terms
-                    </label>
-                    <select
-                      value={editForm.payment_terms}
-                      onChange={(e) =>
-                        setEditForm({
-                          ...editForm,
-                          payment_terms: e.target.value as Customer["payment_terms"],
-                        })
-                      }
-                      className="w-full rounded-md border border-stone-300 bg-white px-3 py-1.5 text-sm"
-                    >
-                      <option value="POD">Pay on Delivery</option>
-                      <option value="BI_WEEKLY">Bi-Weekly</option>
-                      <option value="MONTHLY">Monthly</option>
-                      <option value="PAY_AS_YOU_SELL">Pay-As-You-Sell</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-stone-700">
-                      Credit Limit (₦)
-                    </label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      value={editForm.credit_limit}
-                      onChange={(e) => setEditForm({ ...editForm, credit_limit: e.target.value })}
-                      className="w-full rounded-md border border-stone-300 px-3 py-1.5 text-sm tabular-nums"
-                    />
-                  </div>
+                  {isAdmin && (
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-stone-700">
+                        Payment Terms
+                      </label>
+                      <select
+                        value={editForm.payment_terms}
+                        onChange={(e) =>
+                          setEditForm({
+                            ...editForm,
+                            payment_terms: e.target.value as Customer["payment_terms"],
+                          })
+                        }
+                        className="w-full rounded-md border border-stone-300 bg-white px-3 py-1.5 text-sm"
+                      >
+                        <option value="POD">Pay on Delivery</option>
+                        <option value="BI_WEEKLY">Bi-Weekly</option>
+                        <option value="MONTHLY">Monthly</option>
+                        <option value="PAY_AS_YOU_SELL">Pay-As-You-Sell</option>
+                      </select>
+                    </div>
+                  )}
+                  {isAdmin && (
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-stone-700">
+                        Credit Limit (₦)
+                      </label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        value={editForm.credit_limit}
+                        onChange={(e) => setEditForm({ ...editForm, credit_limit: e.target.value })}
+                        className="w-full rounded-md border border-stone-300 px-3 py-1.5 text-sm tabular-nums"
+                      />
+                    </div>
+                  )}
                   <div>
                     <label className="mb-1 block text-xs font-medium text-stone-700">Address</label>
                     <input

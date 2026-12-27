@@ -17,7 +17,7 @@ from finance.models import (
     StaffDeduction,
     SupplierPayment,
 )
-from operations.models import BulkBatch, ProcessingRun, StockTransfer, Supplier
+from operations.models import BulkBatch, PackagingPurchase, ProcessingRun, StockTransfer, Supplier
 from sales.models import CustomerPayment, CustomerReturn, Order, OrderItem
 
 MONEY_QUANT = Decimal("0.01")
@@ -39,12 +39,18 @@ def _date_range_to_datetimes(period_start: date, period_end: date) -> tuple[date
 
 
 def get_supplier_payable_balance(supplier: Supplier) -> Decimal:
-    """Compute Supplier Accounts Payable: Total External Purchases - Paid Supplier Payouts."""
-    total_billed = (
+    """Compute Supplier Accounts Payable: External Bulk + Packaging Purchases - Paid Payouts."""
+    bulk_billed = (
         BulkBatch.objects.filter(
             supplier=supplier,
             source_type=BulkBatch.SourceType.EXTERNAL_PURCHASE,
         ).aggregate(total=Sum("total_cost"))["total"]
+        or Decimal("0.00")
+    )
+    packaging_billed = (
+        PackagingPurchase.objects.filter(supplier=supplier).aggregate(total=Sum("total_cost"))[
+            "total"
+        ]
         or Decimal("0.00")
     )
     total_paid = (
@@ -54,7 +60,7 @@ def get_supplier_payable_balance(supplier: Supplier) -> Decimal:
         ).aggregate(total=Sum("amount"))["total"]
         or Decimal("0.00")
     )
-    return _q_money(total_billed - total_paid)
+    return _q_money(bulk_billed + packaging_billed - total_paid)
 
 
 @transaction.atomic
@@ -260,8 +266,32 @@ def compute_pnl_and_report_snapshot(
 
     gross_profit = _q_money(net_revenue - total_cogs - total_spoilage)
     operating_expenses = _q_money(expenses_qs.aggregate(total=Sum("amount"))["total"] or Decimal("0.00"))
-    payroll_paid = _q_money(payroll_qs.aggregate(total=Sum("net_pay"))["total"] or Decimal("0.00"))
-    net_profit = _q_money(gross_profit - operating_expenses - payroll_paid)
+
+    # P&L payroll expense = Gross salary - Fines/Damages (Salary advances are cash timing, not expense reduction)
+    advances_deducted_qs = StaffDeduction.objects.filter(
+        deduction_type=StaffDeduction.DeductionType.SALARY_ADVANCE,
+        is_approved=True,
+        payroll_month__in=payroll_qs.values_list("payroll_month", flat=True),
+        staff__in=payroll_qs.values_list("staff", flat=True),
+    )
+    advances_deducted_on_paid = _q_money(
+        advances_deducted_qs.aggregate(total=Sum("amount"))["total"] or Decimal("0.00")
+    )
+    payroll_net_paid = _q_money(payroll_qs.aggregate(total=Sum("net_pay"))["total"] or Decimal("0.00"))
+    payroll_expense = _q_money(payroll_net_paid + advances_deducted_on_paid)
+    net_profit = _q_money(gross_profit - operating_expenses - payroll_expense)
+
+    # Cash flow tracks actual cash disbursed: salary advances on deduction_date + net pay on paid_at
+    advances_disbursed_qs = StaffDeduction.objects.filter(
+        deduction_type=StaffDeduction.DeductionType.SALARY_ADVANCE,
+        is_approved=True,
+        deduction_date__range=(period_start, period_end),
+    )
+    if location is not None:
+        advances_disbursed_qs = advances_disbursed_qs.filter(staff__location=location)
+    salary_advances_disbursed = _q_money(
+        advances_disbursed_qs.aggregate(total=Sum("amount"))["total"] or Decimal("0.00")
+    )
 
     customer_collections = _q_money(
         customer_payments_qs.aggregate(total=Sum("amount"))["total"] or Decimal("0.00")
@@ -270,7 +300,11 @@ def compute_pnl_and_report_snapshot(
         supplier_payments_qs.aggregate(total=Sum("amount"))["total"] or Decimal("0.00")
     )
     net_cash_flow = _q_money(
-        customer_collections - supplier_payouts - operating_expenses - payroll_paid
+        customer_collections
+        - supplier_payouts
+        - operating_expenses
+        - payroll_net_paid
+        - salary_advances_disbursed
     )
 
     top_skus_raw = (
@@ -330,14 +364,15 @@ def compute_pnl_and_report_snapshot(
             "spoilage_writeoff": str(total_spoilage),
             "gross_profit": str(gross_profit),
             "operating_expenses": str(operating_expenses),
-            "payroll_expense": str(payroll_paid),
+            "payroll_expense": str(payroll_expense),
             "net_profit": str(net_profit),
         },
         "cash_flow": {
             "customer_collections": str(customer_collections),
             "supplier_payouts": str(supplier_payouts),
             "operating_expenses": str(operating_expenses),
-            "payroll_paid": str(payroll_paid),
+            "payroll_paid": str(payroll_net_paid),
+            "salary_advances_disbursed": str(salary_advances_disbursed),
             "net_cash_flow": str(net_cash_flow),
         },
         "top_skus": top_skus,

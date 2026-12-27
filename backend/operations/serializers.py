@@ -4,9 +4,10 @@ from rest_framework import serializers
 
 from core.models import Location
 from finance.services import get_supplier_payable_balance
-from inventory.models import BaseMaterial, ProductSKU
+from inventory.models import BaseMaterial, PackagingMaterial, ProductSKU
 from operations.models import (
     BulkBatch,
+    PackagingPurchase,
     ProcessingRun,
     ProcessingRunInput,
     ProcessingRunOutput,
@@ -40,6 +41,11 @@ class SupplierSerializer(serializers.ModelSerializer):
         read_only_fields = ["id", "payable_balance", "created_at", "updated_at"]
 
     def get_payable_balance(self, obj: Supplier) -> str:
+        bulk_billed = getattr(obj, "_bulk_billed", None)
+        if bulk_billed is not None:
+            pkg_billed = getattr(obj, "_pkg_billed", Decimal("0.00"))
+            total_paid = getattr(obj, "_total_paid", Decimal("0.00"))
+            return str((bulk_billed + pkg_billed - total_paid).quantize(Decimal("0.01")))
         return str(get_supplier_payable_balance(obj))
 
 
@@ -277,3 +283,43 @@ class StockAdjustmentCreateSerializer(serializers.Serializer):
     quantity_delta = serializers.DecimalField(max_digits=14, decimal_places=4)
     reason_code = serializers.ChoiceField(choices=StockAdjustment.ReasonCode.choices)
     notes = serializers.CharField(min_length=3)
+
+
+class PackagingPurchaseSerializer(serializers.ModelSerializer):
+    location_name = serializers.CharField(source="location.name", read_only=True)
+    packaging_material_name = serializers.CharField(source="packaging_material.name", read_only=True)
+    supplier_name = serializers.CharField(source="supplier.name", read_only=True)
+    created_by_username = serializers.CharField(source="created_by.username", read_only=True)
+
+    class Meta:
+        model = PackagingPurchase
+        fields = [
+            "id",
+            "purchase_code",
+            "location",
+            "location_name",
+            "packaging_material",
+            "packaging_material_name",
+            "supplier",
+            "supplier_name",
+            "quantity",
+            "total_cost",
+            "unit_cost",
+            "received_at",
+            "notes",
+            "created_by",
+            "created_by_username",
+            "created_at",
+        ]
+        read_only_fields = fields
+
+
+class PackagingPurchaseCreateSerializer(serializers.Serializer):
+    purchase_code = serializers.CharField(max_length=48)
+    location = serializers.PrimaryKeyRelatedField(queryset=Location.objects.all())
+    packaging_material = serializers.PrimaryKeyRelatedField(queryset=PackagingMaterial.objects.all())
+    supplier = serializers.PrimaryKeyRelatedField(queryset=Supplier.objects.all())
+    quantity = serializers.DecimalField(max_digits=14, decimal_places=4, min_value=Decimal("0.0001"))
+    total_cost = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=Decimal("0.00"))
+    received_at = serializers.DateTimeField(required=False, allow_null=True)
+    notes = serializers.CharField(required=False, allow_blank=True, default="")

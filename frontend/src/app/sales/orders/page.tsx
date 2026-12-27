@@ -3,7 +3,7 @@
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Plus, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useFieldArray, useForm } from "react-hook-form";
 import { z } from "zod";
 
@@ -84,6 +84,12 @@ export default function OrdersPage() {
   });
 
   const itemFields = useFieldArray({ control: form.control, name: "items" });
+
+  useEffect(() => {
+    if (user?.assigned_location && !form.getValues("location")) {
+      form.setValue("location", user.assigned_location);
+    }
+  }, [user?.assigned_location, form]);
 
   const createMutation = useMutation({
     mutationFn: (payload: OrderFormValues) =>

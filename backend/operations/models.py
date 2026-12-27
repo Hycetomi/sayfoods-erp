@@ -5,7 +5,7 @@ from django.db import models
 from django.utils import timezone
 
 from core.models import Location, UUIDTimeStampedModel
-from inventory.models import BaseMaterial, ProductSKU
+from inventory.models import BaseMaterial, PackagingMaterial, ProductSKU
 
 
 class Supplier(UUIDTimeStampedModel):
@@ -89,6 +89,43 @@ class BulkBatch(UUIDTimeStampedModel):
 
     def __str__(self):
         return f"{self.batch_code} - {self.base_material.name}"
+
+
+class PackagingPurchase(UUIDTimeStampedModel):
+    """Restock purchase of consumable packaging materials, crediting Supplier AP."""
+
+    purchase_code = models.CharField(max_length=48, unique=True)
+    location = models.ForeignKey(
+        Location,
+        on_delete=models.PROTECT,
+        related_name="packaging_purchases",
+    )
+    packaging_material = models.ForeignKey(
+        PackagingMaterial,
+        on_delete=models.PROTECT,
+        related_name="purchases",
+    )
+    supplier = models.ForeignKey(
+        Supplier,
+        on_delete=models.PROTECT,
+        related_name="packaging_purchases",
+    )
+    quantity = models.DecimalField(max_digits=14, decimal_places=4)
+    total_cost = models.DecimalField(max_digits=14, decimal_places=2)
+    unit_cost = models.DecimalField(max_digits=12, decimal_places=4)
+    received_at = models.DateTimeField(default=timezone.now)
+    notes = models.TextField(blank=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="created_packaging_purchases",
+    )
+
+    class Meta:
+        ordering = ["-received_at"]
+
+    def __str__(self):
+        return f"{self.purchase_code} - {self.packaging_material.name} (+{self.quantity})"
 
 
 class ProcessingRun(UUIDTimeStampedModel):

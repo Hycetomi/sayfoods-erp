@@ -7,6 +7,7 @@ from core.views import (
     StaffProfileViewSet,
     UserViewSet,
     current_user_view,
+    dashboard_summary_view,
 )
 
 app_name = "core"
@@ -19,5 +20,6 @@ router.register("notifications", NotificationViewSet, basename="notification")
 
 urlpatterns = [
     path("me/", current_user_view, name="current-user"),
+    path("dashboard-summary/", dashboard_summary_view, name="dashboard-summary"),
     path("", include(router.urls)),
 ]

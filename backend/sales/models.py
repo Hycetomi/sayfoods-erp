@@ -205,6 +205,7 @@ class CustomerPayment(UUIDTimeStampedModel):
         PENDING = "PENDING", "Pending Verification"
         CONFIRMED = "CONFIRMED", "Confirmed"
         REJECTED = "REJECTED", "Rejected"
+        REVERSED = "REVERSED", "Reversed"
 
     customer = models.ForeignKey(
         Customer,
@@ -247,6 +248,15 @@ class CustomerPayment(UUIDTimeStampedModel):
     )
     verified_at = models.DateTimeField(null=True, blank=True)
     rejection_reason = models.TextField(blank=True)
+    reversed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="reversed_customer_payments",
+    )
+    reversed_at = models.DateTimeField(null=True, blank=True)
+    reversal_reason = models.TextField(blank=True)
 
     class Meta:
         ordering = ["-created_at"]
@@ -267,6 +277,15 @@ class PaymentAllocation(UUIDTimeStampedModel):
         related_name="payment_allocations",
     )
     amount_allocated = models.DecimalField(max_digits=14, decimal_places=2)
+    is_reversed = models.BooleanField(default=False)
+    reversed_at = models.DateTimeField(null=True, blank=True)
+    reversed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="reversed_payment_allocations",
+    )
 
     class Meta:
         ordering = ["created_at"]

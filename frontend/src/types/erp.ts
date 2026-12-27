@@ -236,3 +236,138 @@ export interface GeneratedReport {
   snapshot_data: PnLSnapshot;
   generated_at: string;
 }
+
+export interface Supplier {
+  id: string;
+  name: string;
+  supplier_type: "FARM" | "COMMODITY" | "PACKAGING" | "OTHER";
+  contact_person: string;
+  phone: string;
+  email: string;
+  payable_balance: string;
+  is_active: boolean;
+}
+
+export interface PackagingMaterial {
+  id: string;
+  name: string;
+  sku_code: string;
+  location: string;
+  location_name: string;
+  unit_of_measure: string;
+  quantity_on_hand: string;
+  weighted_avg_cost: string;
+  reorder_threshold: string;
+  is_low_stock: boolean;
+}
+
+export interface PackagingPurchase {
+  id: string;
+  purchase_code: string;
+  location: string;
+  location_name: string;
+  packaging_material: string;
+  packaging_material_name: string;
+  supplier: string;
+  supplier_name: string;
+  quantity: string;
+  total_cost: string;
+  unit_cost: string;
+  received_at: string;
+}
+
+export interface StockTransfer {
+  id: string;
+  transfer_code: string;
+  from_location: string;
+  from_location_name: string;
+  to_location: string;
+  to_location_name: string;
+  product_sku: string;
+  product_sku_code: string;
+  product_sku_name: string;
+  quantity_dispatched: string;
+  unit_cost_snapshot: string;
+  quantity_received_good: string | null;
+  quantity_salvage: string;
+  quantity_spoilage: string;
+  status: "IN_TRANSIT" | "RECEIVED" | "VOIDED";
+  received_at: string | null;
+  notes: string;
+  created_at: string;
+}
+
+export interface OperatingExpense {
+  id: string;
+  location: string;
+  location_name: string;
+  category:
+    | "FUEL_ENERGY"
+    | "TRANSPORT_LOGISTICS"
+    | "RENT_UTILITIES"
+    | "REPAIRS_MAINTENANCE"
+    | "SUPPLIES"
+    | "OTHER";
+  category_display: string;
+  description: string;
+  amount: string;
+  expense_date: string;
+  receipt_url: string;
+  status: "RECORDED" | "VOIDED";
+  created_by_username: string;
+}
+
+export interface StaffProfile {
+  id: string;
+  location: string;
+  location_name: string;
+  full_name: string;
+  job_title: string;
+  phone: string;
+  hire_date: string;
+  employment_status: "ACTIVE" | "SUSPENDED" | "TERMINATED" | "RESIGNED";
+  base_salary: string;
+  bank_name: string;
+  bank_account_number: string;
+}
+
+export interface StaffDeduction {
+  id: string;
+  staff: string;
+  staff_name: string;
+  deduction_type: "ABSENCE_FINE" | "DAMAGE_DEDUCTION" | "SALARY_ADVANCE";
+  deduction_type_display: string;
+  amount: string;
+  deduction_date: string;
+  payroll_month: string;
+  reason: string;
+  is_approved: boolean;
+  logged_by_username: string;
+  approved_by_username: string | null;
+}
+
+export interface PayrollRecord {
+  id: string;
+  staff: string;
+  staff_name: string;
+  staff_job_title: string;
+  location: string;
+  location_name: string;
+  payroll_month: string;
+  base_salary_snapshot: string;
+  total_deductions: string;
+  net_pay: string;
+  status: "DRAFT" | "APPROVED" | "PAID" | "VOIDED";
+  approved_by_username: string | null;
+  paid_at: string | null;
+}
+
+export interface NotificationItem {
+  id: string;
+  notification_type: "PENDING_TRANSFER" | "REPORT_READY" | "LOW_STOCK" | "SYSTEM";
+  title: string;
+  message: string;
+  reference_id: string | null;
+  is_read: boolean;
+  created_at: string;
+}

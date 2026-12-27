@@ -43,7 +43,36 @@ class CustomerSerializer(serializers.ModelSerializer):
         read_only_fields = ["id", "outstanding_balance", "created_at", "updated_at"]
 
     def get_outstanding_balance(self, obj: Customer) -> str:
+        orders_total = getattr(obj, "_orders_total", None)
+        if orders_total is not None:
+            payments_total = getattr(obj, "_payments_total", Decimal("0.00"))
+            credits_total = getattr(obj, "_credits_total", Decimal("0.00"))
+            return str((orders_total - payments_total - credits_total).quantize(Decimal("0.01")))
         return str(get_customer_outstanding_balance(obj))
+
+    def validate(self, attrs):
+        request = self.context.get("request")
+        if request and request.user.is_authenticated:
+            user = get_authenticated_user(request)
+            is_admin = bool(user.is_superuser or user.role == User.Role.ADMIN)
+            if not is_admin:
+                if "credit_limit" in attrs:
+                    existing = self.instance.credit_limit if self.instance else None
+                    if attrs["credit_limit"] != existing:
+                        raise serializers.ValidationError(
+                            {"credit_limit": "Only Admin users can set or modify customer credit limits."}
+                        )
+                if "payment_terms" in attrs:
+                    existing_terms = (
+                        self.instance.payment_terms
+                        if self.instance
+                        else Customer.PaymentTerms.POD
+                    )
+                    if attrs["payment_terms"] != existing_terms:
+                        raise serializers.ValidationError(
+                            {"payment_terms": "Only Admin users can assign or change credit payment terms."}
+                        )
+        return attrs
 
 
 class OrderItemSerializer(serializers.ModelSerializer):
@@ -186,7 +215,16 @@ class PaymentAllocationSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = PaymentAllocation
-        fields = ["id", "payment", "order", "order_number", "amount_allocated", "created_at"]
+        fields = [
+            "id",
+            "payment",
+            "order",
+            "order_number",
+            "amount_allocated",
+            "is_reversed",
+            "reversed_at",
+            "created_at",
+        ]
         read_only_fields = fields
 
 
@@ -220,6 +258,9 @@ class CustomerPaymentSerializer(serializers.ModelSerializer):
             "verified_by_username",
             "verified_at",
             "rejection_reason",
+            "reversed_by",
+            "reversed_at",
+            "reversal_reason",
             "allocations",
             "created_at",
         ]
@@ -239,3 +280,7 @@ class CustomerPaymentLogSerializer(serializers.Serializer):
 class CustomerPaymentVerifySerializer(serializers.Serializer):
     action = serializers.ChoiceField(choices=["CONFIRM", "REJECT"])
     rejection_reason = serializers.CharField(required=False, allow_blank=True, default="")
+
+
+class CustomerPaymentReverseSerializer(serializers.Serializer):
+    reversal_reason = serializers.CharField(min_length=3)
