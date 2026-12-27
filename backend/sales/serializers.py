@@ -47,7 +47,12 @@ class CustomerSerializer(serializers.ModelSerializer):
         if orders_total is not None:
             payments_total = getattr(obj, "_payments_total", Decimal("0.00"))
             credits_total = getattr(obj, "_credits_total", Decimal("0.00"))
-            return str((orders_total - payments_total - credits_total).quantize(Decimal("0.01")))
+            payouts_total = getattr(obj, "_payouts_total", Decimal("0.00"))
+            return str(
+                (orders_total - payments_total - credits_total + payouts_total).quantize(
+                    Decimal("0.01")
+                )
+            )
         return str(get_customer_outstanding_balance(obj))
 
     def validate(self, attrs):
@@ -182,6 +187,7 @@ class CustomerReturnSerializer(serializers.ModelSerializer):
             "stock_disposition",
             "replacement_cogs",
             "credit_amount",
+            "refund_paid_out",
             "reason",
             "created_by",
             "created_at",

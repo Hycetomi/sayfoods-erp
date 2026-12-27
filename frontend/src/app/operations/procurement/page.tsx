@@ -30,19 +30,19 @@ export default function ProcurementPage() {
 
   const { data: locations } = useQuery({
     queryKey: ["locations"],
-    queryFn: () => apiFetch<PaginatedResponse<Location>>("/core/locations/"),
+    queryFn: () => apiFetch<PaginatedResponse<Location>>("/core/locations/?page_size=500"),
     enabled: canAccess,
   });
 
   const { data: materials } = useQuery({
     queryKey: ["base-materials"],
-    queryFn: () => apiFetch<PaginatedResponse<BaseMaterial>>("/inventory/base-materials/"),
+    queryFn: () => apiFetch<PaginatedResponse<BaseMaterial>>("/inventory/base-materials/?page_size=500"),
     enabled: canAccess,
   });
 
   const { data: suppliers } = useQuery({
     queryKey: ["suppliers"],
-    queryFn: () => apiFetch<PaginatedResponse<Supplier>>("/operations/suppliers/"),
+    queryFn: () => apiFetch<PaginatedResponse<Supplier>>("/operations/suppliers/?page_size=500"),
     enabled: canAccess,
   });
 
@@ -54,7 +54,7 @@ export default function ProcurementPage() {
 
   const { data: packaging } = useQuery({
     queryKey: ["packaging-materials"],
-    queryFn: () => apiFetch<PaginatedResponse<PackagingMaterial>>("/inventory/packaging-materials/"),
+    queryFn: () => apiFetch<PaginatedResponse<PackagingMaterial>>("/inventory/packaging-materials/?page_size=500"),
     enabled: canAccess,
   });
 

@@ -57,25 +57,25 @@ export default function ProcessingRunsPage() {
 
   const { data: locations } = useQuery({
     queryKey: ["locations", "repackage"],
-    queryFn: () => apiFetch<PaginatedResponse<Location>>("/core/locations/?can_repackage=true"),
+    queryFn: () => apiFetch<PaginatedResponse<Location>>("/core/locations/?can_repackage=true&page_size=500"),
     enabled: !!user,
   });
 
   const { data: materials } = useQuery({
     queryKey: ["base-materials"],
-    queryFn: () => apiFetch<PaginatedResponse<BaseMaterial>>("/inventory/base-materials/"),
+    queryFn: () => apiFetch<PaginatedResponse<BaseMaterial>>("/inventory/base-materials/?page_size=500"),
     enabled: !!user,
   });
 
   const { data: batches } = useQuery({
     queryKey: ["bulk-batches"],
-    queryFn: () => apiFetch<PaginatedResponse<BulkBatch>>("/operations/bulk-batches/"),
+    queryFn: () => apiFetch<PaginatedResponse<BulkBatch>>("/operations/bulk-batches/?page_size=500"),
     enabled: !!user,
   });
 
   const { data: skus } = useQuery({
     queryKey: ["product-skus"],
-    queryFn: () => apiFetch<PaginatedResponse<ProductSKU>>("/inventory/skus/"),
+    queryFn: () => apiFetch<PaginatedResponse<ProductSKU>>("/inventory/skus/?page_size=500"),
     enabled: !!user,
   });
 

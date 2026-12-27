@@ -25,13 +25,13 @@ export default function InventoryPage() {
 
   const { data: stockData, isLoading: stockLoading } = useQuery({
     queryKey: ["finished-stock"],
-    queryFn: () => apiFetch<PaginatedResponse<FinishedStock>>("/inventory/finished-stock/"),
+    queryFn: () => apiFetch<PaginatedResponse<FinishedStock>>("/inventory/finished-stock/?page_size=500"),
     enabled: !!user,
   });
 
   const { data: skusData } = useQuery({
     queryKey: ["product-skus"],
-    queryFn: () => apiFetch<PaginatedResponse<ProductSKU>>("/inventory/skus/"),
+    queryFn: () => apiFetch<PaginatedResponse<ProductSKU>>("/inventory/skus/?page_size=500"),
     enabled: !!user,
   });
 

@@ -45,7 +45,7 @@ export default function CustomersDirectoryPage() {
   const [showForm, setShowForm] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
-  const queryParams = new URLSearchParams();
+  const queryParams = new URLSearchParams({ page_size: "500" });
   if (search.trim()) queryParams.set("search", search.trim());
   if (typeFilter) queryParams.set("customer_type", typeFilter);
   const qs = queryParams.toString();
@@ -59,7 +59,7 @@ export default function CustomersDirectoryPage() {
 
   const { data: locations } = useQuery({
     queryKey: ["locations"],
-    queryFn: () => apiFetch<PaginatedResponse<Location>>("/core/locations/"),
+    queryFn: () => apiFetch<PaginatedResponse<Location>>("/core/locations/?page_size=500"),
     enabled: !!user,
   });
 

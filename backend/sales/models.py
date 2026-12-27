@@ -181,6 +181,12 @@ class CustomerReturn(UUIDTimeStampedModel):
     credit_amount = models.DecimalField(
         max_digits=14, decimal_places=2, default=Decimal("0.00")
     )
+    refund_paid_out = models.DecimalField(
+        max_digits=14,
+        decimal_places=2,
+        default=Decimal("0.00"),
+        help_text="Cash handed back to the customer for a REFUND on an already-paid order.",
+    )
     reason = models.TextField()
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,

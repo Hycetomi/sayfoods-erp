@@ -118,7 +118,7 @@ export interface Customer {
 export interface CustomerLedgerEntry {
   id: string;
   date: string;
-  entry_type: "ORDER" | "PAYMENT" | "CREDIT_NOTE" | "REFUND";
+  entry_type: "ORDER" | "PAYMENT" | "CREDIT_NOTE" | "REFUND" | "REFUND_PAYOUT";
   reference: string;
   description: string;
   debit: string;
@@ -205,9 +205,11 @@ export interface PnLSnapshot {
   };
   cash_flow: {
     customer_collections: string;
+    refunds_paid_out: string;
     supplier_payouts: string;
     operating_expenses: string;
     payroll_paid: string;
+    salary_advances_disbursed: string;
     net_cash_flow: string;
   };
   top_skus: Array<{

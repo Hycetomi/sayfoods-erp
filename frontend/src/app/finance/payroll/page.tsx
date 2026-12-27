@@ -40,7 +40,7 @@ export default function PayrollPage() {
 
   const { data: staffList } = useQuery({
     queryKey: ["staff-profiles"],
-    queryFn: () => apiFetch<PaginatedResponse<StaffProfile>>("/core/staff/"),
+    queryFn: () => apiFetch<PaginatedResponse<StaffProfile>>("/core/staff/?page_size=500"),
     enabled: canAccess,
   });
 

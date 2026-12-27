@@ -296,11 +296,22 @@ def compute_pnl_and_report_snapshot(
     customer_collections = _q_money(
         customer_payments_qs.aggregate(total=Sum("amount"))["total"] or Decimal("0.00")
     )
+    # Cash handed back on refunds is a real outflow, whatever later happened to the order
+    refund_payouts_qs = CustomerReturn.objects.filter(
+        refund_paid_out__gt=Decimal("0.00"),
+        created_at__range=(start_dt, end_dt),
+    )
+    if location is not None:
+        refund_payouts_qs = refund_payouts_qs.filter(order__location=location)
+    refunds_paid_out = _q_money(
+        refund_payouts_qs.aggregate(total=Sum("refund_paid_out"))["total"] or Decimal("0.00")
+    )
     supplier_payouts = _q_money(
         supplier_payments_qs.aggregate(total=Sum("amount"))["total"] or Decimal("0.00")
     )
     net_cash_flow = _q_money(
         customer_collections
+        - refunds_paid_out
         - supplier_payouts
         - operating_expenses
         - payroll_net_paid
@@ -369,6 +380,7 @@ def compute_pnl_and_report_snapshot(
         },
         "cash_flow": {
             "customer_collections": str(customer_collections),
+            "refunds_paid_out": str(refunds_paid_out),
             "supplier_payouts": str(supplier_payouts),
             "operating_expenses": str(operating_expenses),
             "payroll_paid": str(payroll_net_paid),

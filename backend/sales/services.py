@@ -65,7 +65,13 @@ def get_customer_outstanding_balance(customer: Customer) -> Decimal:
         .aggregate(total=Sum("credit_amount"))["total"]
         or Decimal("0.00")
     )
-    return _q_money(orders_total - payments_total - credits_total)
+    # Cash physically handed back on refunds stays on the ledger even if the order is later voided
+    refunds_paid_out = (
+        CustomerReturn.objects.filter(order__customer=customer)
+        .aggregate(total=Sum("refund_paid_out"))["total"]
+        or Decimal("0.00")
+    )
+    return _q_money(orders_total - payments_total - credits_total + refunds_paid_out)
 
 
 def get_customer_ledger(customer: Customer) -> dict[str, Any]:
@@ -129,6 +135,24 @@ def get_customer_ledger(customer: Customer) -> dict[str, Any]:
             }
         )
 
+    payouts = CustomerReturn.objects.filter(
+        order__customer=customer,
+        refund_paid_out__gt=Decimal("0.00"),
+    ).select_related("order").order_by("created_at", "id")
+    for ret in payouts:
+        entries.append(
+            {
+                "id": f"{ret.id}-payout",
+                "date": ret.created_at.isoformat(),
+                "entry_type": "REFUND_PAYOUT",
+                "reference": ret.order.order_number,
+                "description": "Refund paid out to customer",
+                "debit": ret.refund_paid_out,
+                "credit": Decimal("0.00"),
+                "status": "PAID_OUT",
+            }
+        )
+
     entries.sort(key=lambda e: e["date"])
 
     running = Decimal("0.00")
@@ -174,6 +198,45 @@ def get_customer_ledger(customer: Customer) -> dict[str, Any]:
         "unallocated_credit": str(_q_money(unallocated_credit)),
         "entries": formatted_entries,
     }
+
+
+def _release_order_allocations(
+    order: Order, amount: Decimal, released_by: User
+) -> list[tuple[CustomerPayment, Decimal]]:
+    """
+    Soft-reverse up to `amount` of a single order's active payment allocations (newest first).
+    A partially released allocation is reversed and re-issued for the amount that stays on the order.
+    Does not touch order.amount_allocated or the payments' unallocated_credit: callers decide.
+    """
+    remaining = _q_money(amount)
+    released: list[tuple[CustomerPayment, Decimal]] = []
+    if remaining <= 0:
+        return released
+
+    now = timezone.now()
+    allocations = list(
+        PaymentAllocation.objects.select_for_update()
+        .select_related("payment")
+        .filter(order=order, is_reversed=False)
+        .order_by("-created_at", "-id")
+    )
+    for alloc in allocations:
+        if remaining <= 0:
+            break
+        take = min(remaining, alloc.amount_allocated)
+        alloc.is_reversed = True
+        alloc.reversed_at = now
+        alloc.reversed_by = released_by
+        alloc.save(update_fields=["is_reversed", "reversed_at", "reversed_by", "updated_at"])
+        kept = _q_money(alloc.amount_allocated - take)
+        if kept > 0:
+            PaymentAllocation.objects.create(
+                payment=alloc.payment, order=order, amount_allocated=kept
+            )
+        payment = CustomerPayment.objects.select_for_update().get(id=alloc.payment.id)
+        released.append((payment, take))
+        remaining = _q_money(remaining - take)
+    return released
 
 
 def _allocate_payment_fifo(payment: CustomerPayment) -> list[PaymentAllocation]:
@@ -394,12 +457,31 @@ def void_order(*, order_id, voided_by: User, void_reason: str) -> Order:
     if order.status == Order.Status.VOIDED:
         raise ValidationError("Order is already voided.")
 
-    # Restore FinishedStock for each item at its original snapshotted COGS
+    # Restore only the units the customer still holds, at their original snapshotted COGS.
+    # Returned units were already routed (restock / salvage / spoilage) when the return was logged,
+    # while replacement units handed out on REPLACEMENT returns are with the customer too.
+    returns = list(order.returns.all())
     for item in order.items.select_related("product_sku").all():
+        returned_qty = sum(
+            (r.quantity for r in returns if r.product_sku_id == item.product_sku_id),
+            Decimal("0.0000"),
+        )
+        replaced_qty = sum(
+            (
+                r.quantity
+                for r in returns
+                if r.product_sku_id == item.product_sku_id
+                and r.resolution == CustomerReturn.Resolution.REPLACEMENT
+            ),
+            Decimal("0.0000"),
+        )
+        restore_qty = _q_unit(item.quantity - returned_qty + replaced_qty)
+        if restore_qty <= 0:
+            continue
         _update_finished_stock_weighted_avg(
             location=order.location,
             product_sku=item.product_sku,
-            added_qty=item.quantity,
+            added_qty=restore_qty,
             added_unit_cogs=item.unit_cogs_snapshot,
         )
 
@@ -470,6 +552,12 @@ def record_customer_return(
         raise ValidationError({"reason": "Return reason is required."})
 
     order = Order.objects.select_for_update().select_related("location").get(id=order_id)
+    if (
+        created_by.role == User.Role.BRANCH_SALES_REP
+        and not created_by.is_superuser
+        and (created_by.assigned_location is None or created_by.assigned_location.id != order.location.id)
+    ):
+        raise PermissionDenied("Branch Sales Reps can only log returns on orders from their assigned branch.")
     if order.status != Order.Status.CONFIRMED:
         raise ValidationError("Returns can only be logged against confirmed orders.")
 
@@ -522,6 +610,8 @@ def record_customer_return(
 
     replacement_cogs = Decimal("0.00")
     final_credit = Decimal("0.00")
+    refund_paid_out = Decimal("0.00")
+    freed_payments: list[CustomerPayment] = []
 
     if resolution == CustomerReturn.Resolution.REPLACEMENT:
         try:
@@ -545,7 +635,7 @@ def record_customer_return(
             raise ValidationError(
                 {"credit_amount": f"Credit amount ({final_credit}) cannot exceed returned value ({max_credit})."}
             )
-        # Apply credit directly against the order's allocated amount so Order status & Running Ledger stay in sync
+        # The credit settles the order's unpaid part first, so Order status & Running Ledger stay in sync
         order_due = _q_money(order.total_amount - order.amount_allocated)
         applied_to_order = min(final_credit, max(Decimal("0.00"), order_due))
         if applied_to_order > 0:
@@ -557,7 +647,23 @@ def record_customer_return(
             )
             order.save(update_fields=["amount_allocated", "payment_status", "updated_at"])
 
-    return CustomerReturn.objects.create(
+        # Any credit beyond the unpaid part covers money the customer already paid on this order:
+        # release that much of the payment allocations (the credit now covers it instead).
+        excess = _q_money(final_credit - applied_to_order)
+        if excess > 0:
+            released = _release_order_allocations(order, excess, created_by)
+            released_total = _q_money(sum((amt for _, amt in released), Decimal("0.00")))
+            if resolution == CustomerReturn.Resolution.CREDIT_NOTE:
+                # Freed money becomes stored customer credit, usable by FIFO on other/future orders
+                for payment, amt in released:
+                    payment.unallocated_credit = _q_money(payment.unallocated_credit + amt)
+                    payment.save(update_fields=["unallocated_credit", "updated_at"])
+                    freed_payments.append(payment)
+            else:
+                # REFUND: the freed money is handed back to the customer in cash
+                refund_paid_out = released_total
+
+    customer_return = CustomerReturn.objects.create(
         order=order,
         product_sku=product_sku,
         quantity=qty,
@@ -565,9 +671,15 @@ def record_customer_return(
         stock_disposition=stock_disposition,
         replacement_cogs=replacement_cogs,
         credit_amount=final_credit,
+        refund_paid_out=refund_paid_out,
         reason=reason.strip(),
         created_by=created_by,
     )
+
+    for payment in freed_payments:
+        _allocate_payment_fifo(payment)
+
+    return customer_return
 
 
 @transaction.atomic

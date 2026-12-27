@@ -120,6 +120,15 @@ export function AppShell({ children, title }: { children: ReactNode; title: stri
     refetchInterval: 60_000,
   });
 
+  // Server-side count so the badge is right even with more than one page of notifications
+  const { data: unreadData } = useQuery({
+    queryKey: ["notifications", "unread-count"],
+    queryFn: () =>
+      apiFetch<PaginatedResponse<NotificationItem>>("/core/notifications/?is_read=false&page_size=1"),
+    enabled: !!user,
+    refetchInterval: 60_000,
+  });
+
   const markReadMutation = useMutation({
     mutationFn: (id: string) =>
       apiFetch<NotificationItem>(`/core/notifications/${id}/mark-read/`, { method: "POST" }),
@@ -147,7 +156,7 @@ export function AppShell({ children, title }: { children: ReactNode; title: stri
   }
 
   const visibleNav = NAV_ITEMS.filter((item) => item.roles.includes(user.role));
-  const unreadCount = notifications?.results.filter((n) => !n.is_read).length ?? 0;
+  const unreadCount = unreadData?.count ?? 0;
 
   return (
     <div className="flex min-h-screen bg-[#f8f7f4]">

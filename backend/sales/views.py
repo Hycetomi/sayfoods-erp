@@ -74,12 +74,19 @@ class CustomerViewSet(
             .annotate(total=Sum("credit_amount"))
             .values("total")[:1]
         )
+        payouts_sub = (
+            CustomerReturn.objects.filter(order__customer=OuterRef("pk"))
+            .values("order__customer")
+            .annotate(total=Sum("refund_paid_out"))
+            .values("total")[:1]
+        )
         qs = (
             Customer.objects.select_related("assigned_location")
             .annotate(
                 _orders_total=Coalesce(Subquery(orders_sub), zero),
                 _payments_total=Coalesce(Subquery(payments_sub), zero),
                 _credits_total=Coalesce(Subquery(credits_sub), zero),
+                _payouts_total=Coalesce(Subquery(payouts_sub), zero),
             )
             .all()
         )

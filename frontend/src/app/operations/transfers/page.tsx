@@ -49,13 +49,13 @@ export default function TransfersPage() {
 
   const { data: locations } = useQuery({
     queryKey: ["locations"],
-    queryFn: () => apiFetch<PaginatedResponse<Location>>("/core/locations/"),
+    queryFn: () => apiFetch<PaginatedResponse<Location>>("/core/locations/?page_size=500"),
     enabled: !!user,
   });
 
   const { data: skus } = useQuery({
     queryKey: ["product-skus"],
-    queryFn: () => apiFetch<PaginatedResponse<ProductSKU>>("/inventory/skus/"),
+    queryFn: () => apiFetch<PaginatedResponse<ProductSKU>>("/inventory/skus/?page_size=500"),
     enabled: !!user,
   });
 
